@@ -3,7 +3,8 @@
 //! Use this module when PowerShell reads the string as code: a tool that runs
 //! `powershell -Command <string>` or `pwsh -Command <string>` (many hook
 //! runners on Windows), or a line in a script. [`join`] returns
-//! `& '<program>' '<arg>' ...`, which starts the program so that the program's
+//! `& '<program>' '<arg>' ...` (with a longer program part when the path has
+//! wildcard characters, see below), which starts the program so that the program's
 //! C runtime reads exactly the given arguments, in Windows PowerShell 5.1 and
 //! in PowerShell 7, whatever `$PSNativeCommandArgumentPassing` is set to.
 //!
@@ -13,6 +14,21 @@
 //!   path is an expression and the arguments after it are a parser error.
 //! - Every string is a single-quoted literal, in which PowerShell expands
 //!   nothing (`$`, `` ` `` and `%` are plain characters); `'` is doubled.
+//! - PowerShell reads the program after `&` as a wildcard pattern. Windows
+//!   PowerShell 5.1 then fails to start a path such as `C:\a[]b\x.exe` and
+//!   starts `C:\q1\x.exe` when given `C:\q[1]\x.exe`; PowerShell 7 may start
+//!   another matching file when the named one is missing. A program that
+//!   contains `[`, `]`, `` ` ``, `*` or `?` is therefore written as code that
+//!   picks its spelling by version: the pattern with each of those characters
+//!   escaped by a backtick for 5.1, `Get-Item -LiteralPath` for 7. Either way
+//!   exactly the named file starts, or nothing does:
+//!
+//!   ```text
+//!   & $(if ($PSVersionTable.PSVersion.Major -lt 6) {'C:\q`[1`]\x.exe'} else {Microsoft.PowerShell.Management\Get-Item -LiteralPath 'C:\q[1]\x.exe'}) 'a'
+//!   ```
+//!
+//!   Arguments are not read as patterns, so `[`, `*` and `?` in them stay
+//!   as they are.
 //! - The output contains only printable ASCII. A string with any other
 //!   character (non-ASCII, tab, line feed) becomes a subexpression such as
 //!   `$('caf'+[char]0x00E9)`. Windows PowerShell 5.1 reads a script file without
@@ -46,14 +62,19 @@
 //! first.
 //!
 //! PowerShell's exit code after `-Command` is 1 when the program fails, not the
-//! program's own exit code. Append `; exit $LASTEXITCODE` to pass it through:
+//! program's own exit code. To pass it through, append
+//! `; if ($?) { exit 0 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1`:
+//! 0 on success, the program's own code when it is not 0, and 1 when the
+//! program did not start. (`; exit $LASTEXITCODE` alone exits with 0 when the
+//! program did not start, because `$LASTEXITCODE` is then empty.)
 //!
 //! ```
 //! use winquote::powershell;
 //!
 //! let code = powershell::join(r"C:\Users\alice\bin\tool.exe", ["hook", "pre-commit"])?;
 //! assert_eq!(code, r"& 'C:\Users\alice\bin\tool.exe' 'hook' 'pre-commit'");
-//! let command = format!("{code}; exit $LASTEXITCODE");
+//! let command =
+//!     format!("{code}; if ($?) {{ exit 0 }}; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1");
 //! # let _ = command;
 //! # Ok::<(), winquote::Error>(())
 //! ```
@@ -113,6 +134,13 @@ pub fn quote(arg: &str) -> Result<String, Error> {
 ///
 /// let code = powershell::join(r"C:\Users\o'brien\$tools\tool.exe", ["--name", "a b"])?;
 /// assert_eq!(code, r"& 'C:\Users\o''brien\$tools\tool.exe' '--name' 'a b'");
+///
+/// // A program with wildcard characters picks its spelling by version.
+/// let code = powershell::join(r"C:\tools[1]\tool.exe", ["[x]"])?;
+/// assert_eq!(
+///     code,
+///     r"& $(if ($PSVersionTable.PSVersion.Major -lt 6) {'C:\tools`[1`]\tool.exe'} else {Microsoft.PowerShell.Management\Get-Item -LiteralPath 'C:\tools[1]\tool.exe'}) '[x]'"
+/// );
 /// # Ok::<(), winquote::Error>(())
 /// ```
 pub fn join<I>(program: &str, args: I) -> Result<String, Error>
@@ -123,7 +151,7 @@ where
     program::check(program, |c| (c == '\0').then_some(ErrorKind::Nul))?;
     let mut out = String::with_capacity(program.len() + 4);
     out.push_str("& ");
-    push_string(&mut out, program);
+    push_program(&mut out, program);
     for (index, arg) in args.into_iter().enumerate() {
         let arg = arg.as_ref();
         check_arg(arg).map_err(|error| error.at(Position::Argument(index)))?;
@@ -164,6 +192,48 @@ fn check_arg(arg: &str) -> Result<(), Error> {
 /// Framework under Windows PowerShell 5.1.
 fn is_net_whitespace(c: char) -> bool {
     c.is_whitespace() || c == '\u{180e}'
+}
+
+/// The characters of PowerShell's wildcard patterns, the escape character
+/// `` ` `` included. `*` and `?` cannot be in a Windows file name, but `?` is in
+/// the `\\?\` prefix.
+const WILDCARD: [char; 5] = ['[', ']', '`', '*', '?'];
+
+/// Appends the program after `&`.
+///
+/// PowerShell reads a path after `&` as a wildcard pattern. Windows PowerShell
+/// 5.1 always does, so a path it cannot parse as a pattern (`a[]b`, an unclosed
+/// `[`) fails to start and a path that matches another file (`q[1]` matches
+/// `q1`) starts that file; given the pattern with every wildcard character
+/// escaped by a backtick, it starts exactly the named file. PowerShell 7 reads
+/// the path literally and never removes the escapes, but when no file has
+/// that path it reads it as a pattern and may start another file;
+/// `Get-Item -LiteralPath` fails instead. A path with a wildcard character
+/// therefore becomes code that picks one of the two by version:
+///
+/// ```text
+/// $(if ($PSVersionTable.PSVersion.Major -lt 6) {'C:\q`[1`]\x.exe'} else {Microsoft.PowerShell.Management\Get-Item -LiteralPath 'C:\q[1]\x.exe'})
+/// ```
+///
+/// `Get-Item` is module-qualified so that an alias or a function of that name
+/// is not used.
+fn push_program(out: &mut String, program: &str) {
+    if !program.contains(WILDCARD) {
+        push_string(out, program);
+        return;
+    }
+    let mut escaped = String::with_capacity(program.len() + 8);
+    for c in program.chars() {
+        if WILDCARD.contains(&c) {
+            escaped.push('`');
+        }
+        escaped.push(c);
+    }
+    out.push_str("$(if ($PSVersionTable.PSVersion.Major -lt 6) {");
+    push_string(out, &escaped);
+    out.push_str("} else {Microsoft.PowerShell.Management\\Get-Item -LiteralPath ");
+    push_string(out, program);
+    out.push_str("})");
 }
 
 /// Printable ASCII, the only characters written as they are.
@@ -321,6 +391,36 @@ mod tests {
         assert_eq!(
             join(r"C:\a%b!c$d\x.exe", ["%PATH%", "!x!"]).unwrap(),
             r"& 'C:\a%b!c$d\x.exe' '%PATH%' '!x!'"
+        );
+    }
+
+    #[test]
+    fn join_picks_the_program_by_version_when_it_has_wildcards() {
+        const V5: &str = "$(if ($PSVersionTable.PSVersion.Major -lt 6) {";
+        const V7: &str = "} else {Microsoft.PowerShell.Management\\Get-Item -LiteralPath ";
+        assert_eq!(
+            join(r"C:\q[1]\x.exe", ["a[b]", "*"]).unwrap(),
+            format!(r"& {V5}'C:\q`[1`]\x.exe'{V7}'C:\q[1]\x.exe'}}) 'a[b]' '*'")
+        );
+        assert_eq!(
+            join(r"C:\o'b`r\a[]b x[y\x.exe", Vec::<&str>::new()).unwrap(),
+            format!(r"& {V5}'C:\o''b``r\a`[`]b x`[y\x.exe'{V7}'C:\o''b`r\a[]b x[y\x.exe'}})")
+        );
+        assert_eq!(
+            join("C:\\caf\u{e9}]\\x.exe", ["a"]).unwrap(),
+            format!(
+                r"& {V5}$('C:\caf'+[char]0x00E9+'`]\x.exe'){V7}$('C:\caf'+[char]0x00E9+']\x.exe')}}) 'a'"
+            )
+        );
+        assert_eq!(
+            join(r"\\?\C:\x.exe", ["a"]).unwrap(),
+            format!(r"& {V5}'\\`?\C:\x.exe'{V7}'\\?\C:\x.exe'}}) 'a'")
+        );
+        // Without wildcard characters the program stays a plain literal, and
+        // arguments are never escaped.
+        assert_eq!(
+            join(r"C:\a{b}~\x.exe", ["[a]", "`"]).unwrap(),
+            r"& 'C:\a{b}~\x.exe' '[a]' '`'"
         );
     }
 

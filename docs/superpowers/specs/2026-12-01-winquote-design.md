@@ -236,6 +236,12 @@ native-argument passing, then the program's C runtime.
 `join`: `& ` + string(program), then for each argument a space and
 `quote(arg)`.
 
+Corrected in 0.1.1: PowerShell reads the program after `&` as a wildcard
+pattern, so a program that contains `[`, `]`, `` ` ``, `*` or `?` is written as
+`$(if ($PSVersionTable.PSVersion.Major -lt 6) {<escaped>} else
+{Microsoft.PowerShell.Management\Get-Item -LiteralPath <literal>})`. The reasons
+and the rejected forms are in `2026-12-01-powershell-wildcard-program-design.md`.
+
 - `&` is the call operator. Without it, a statement starting with a quoted
   string is an expression, so `"C:\x.exe" a` is a parser error.
 
@@ -294,8 +300,9 @@ function or script, and depends on the legacy quirks staying as they are.
 
 Exit codes are outside the quoting: with `-Command`, PowerShell exits with 1 when
 the last command failed, not with the program's code. The README shows
-appending `; exit $LASTEXITCODE` (verified to pass the code through in 5.1 and
-7.6).
+appending `; if ($?) { exit 0 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1`
+(corrected in 0.1.1; 0.1.0 showed `; exit $LASTEXITCODE`, which exits with 0
+when the program did not start, because `$LASTEXITCODE` is then empty).
 
 ### 5.5 Errors
 
@@ -380,6 +387,10 @@ program that prints its command line and its argv as parsed by Rust's `std`,
   normally.
 - The five single-quote characters, `[ ]`, `%`, `!`, `$`, backtick and spaces in
   the program path, tab and line feed in arguments: correct in 5.1 and 7.6.
+  (Wrong for `[ ]` and backtick, found after 0.1.0: the directory tried was
+  `f[g]h`, a valid pattern that matched no other file, so 5.1 fell back to the
+  literal path. `a[]b` fails and `q[1]` starts `q1`; see
+  `2026-12-01-powershell-wildcard-program-design.md`.)
 
 ### 6.2 Tests
 
@@ -472,7 +483,8 @@ they can be checked.
   UTF-16 code units of a command line to the caller. The PowerShell form spends
   about 15 characters per non-ASCII character, so a `-Command` with a few
   thousand of them fails to start (safely).
-- Exit codes through `-Command` need `; exit $LASTEXITCODE`.
+- Exit codes through `-Command` need
+  `; if ($?) { exit 0 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1`.
 
 ## 9. Left to the builder
 
