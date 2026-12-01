@@ -446,8 +446,8 @@ they can be checked.
 - `Cargo.lock` is committed (CI reproducibility); `testkit` is a workspace
   member with `publish = false`, so the published crate has no test-only files
   (`include` in `Cargo.toml`).
-- Version 0.1.0. The LICENSE-MIT copyright line names "winquote contributors"
-  instead of a person.
+- Version 0.1.0. The LICENSE-MIT copyright line named "winquote contributors"
+  instead of a person; the user later chose pollenjp (section 12).
 
 ## 8. Safety limits (also in the README)
 
@@ -527,3 +527,32 @@ What it raised, and what was done:
 - The PowerShell form's growth with non-ASCII text is documented (8).
 - CI jobs got time limits; the crate category `os::windows-apis` (meant for
   API bindings) was dropped.
+
+## 12. Release (after the merge)
+
+The user decided, through the commander, on 2026-12-01:
+
+- 0.1.0 is dated 2026-12-01, tagged `v0.1.0`, and gets a GitHub release.
+- The LICENSE-MIT copyright holder is pollenjp, replacing the builder's call
+  in section 7.
+- Releases use crates.io Trusted Publishing. The first one, 0.1.0, is
+  published by hand, because Trusted Publishing can be set up only for a crate
+  that already exists.
+
+Calls made by the builder (the steps are in `docs/releasing.md`):
+
+- `.github/workflows/release.yml` runs on `v*` tags. The publishing job runs
+  in the GitHub environment `release`, which the crates.io settings name, so
+  that the environment's rules (for example, tags matching `v*` only) also
+  guard publishing.
+- The workflow fails unless the tag is on `main`, equals `v` followed by
+  `version` in `Cargo.toml`, and has a dated section in `CHANGELOG.md`.
+- It skips `cargo publish` when the crates.io sparse index already lists the
+  version, so pushing `v0.1.0` after the manual publish only creates the
+  GitHub release, and a re-run after a partial failure is safe.
+- The GitHub release is created by the workflow, in a second job that alone
+  has `contents: write` (the publishing job has `id-token: write` only), with
+  the version's `CHANGELOG.md` section as the notes; it is skipped when the
+  release exists.
+- The release steps are in `docs/releasing.md` rather than the README, which
+  is the crate's page on crates.io and is meant for users.
