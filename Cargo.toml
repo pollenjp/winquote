@@ -1,0 +1,21 @@
+[workspace]
+members = [".", "testkit"]
+
+[package]
+name = "winquote"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Quote command lines for Windows: MSVCRT argv, cmd.exe and PowerShell"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/pollenjp/winquote"
+readme = "README.md"
+keywords = ["windows", "quote", "escape", "cmd", "powershell"]
+categories = ["command-line-interface", "encoding"]
+include = ["/src", "/Cargo.toml", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE", "/CHANGELOG.md"]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

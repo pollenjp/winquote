@@ -1,0 +1,10 @@
+[package]
+name = "testkit"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "Test support for winquote: reader models, a seeded generator, argv-echo and the Windows round trips"
+
+[dependencies]
+winquote = { path = ".." }
