@@ -64,6 +64,10 @@ const PROGRAMS: &[&str] = &[
     "tool",
     r"C:\x\run.bat",
     r"C:\x\run.CMD. ",
+    r"C:\x\run.bat\.",
+    r"C:\Windows\System32\cmd.exe",
+    "cmd",
+    "C:\\Users\\\u{5c71}\u{7530}\\tool.exe",
     "a\"b.exe",
     "",
 ];

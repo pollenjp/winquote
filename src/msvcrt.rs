@@ -11,11 +11,14 @@
 //! where `CommandLineToArgvW`, the older `msvcrt.dll` and Rust's own parser
 //! differ from them. All of them read it back the same way.
 //!
-//! - The program is always quoted. It may not be empty, contain `"` or name a
-//!   batch file.
+//! - The program is always quoted. It may not be empty, contain `"`, be cmd.exe
+//!   or name a batch file.
 //! - An argument stays bare unless it is empty or contains whitespace, `"`,
-//!   `*` or `?`. Quoting `*` and `?` keeps wildcard expansion off in programs
-//!   that expand them (`setargv.obj`, MinGW).
+//!   `*` or `?`. Quoting `*` and `?` is harmless, and stops wildcard expansion
+//!   in runtimes that skip quoted arguments (such as `msvcrt.dll`, used by
+//!   MinGW programs). Programs linked with the Universal C runtime's
+//!   `setargv.obj` expand wildcards even in quoted arguments, which no quoting
+//!   can prevent.
 //! - Only NUL is refused in arguments.
 //!
 //! ```
@@ -60,8 +63,8 @@ pub fn quote(arg: &str) -> Result<String, Error> {
 ///
 /// # Errors
 ///
-/// - [`ErrorKind::EmptyProgram`], [`ErrorKind::QuoteInProgram`] or
-///   [`ErrorKind::BatchFile`] for the program.
+/// - [`ErrorKind::EmptyProgram`], [`ErrorKind::QuoteInProgram`],
+///   [`ErrorKind::CmdExe`] or [`ErrorKind::BatchFile`] for the program.
 /// - [`ErrorKind::Nul`] for the program or an argument.
 ///
 /// [`Error::position`] tells which input was refused.

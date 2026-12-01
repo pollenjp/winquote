@@ -167,39 +167,24 @@ pub mod ps {
         matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}')
     }
 
-    /// Reads `& <literal>( <literal>)*` as PowerShell's tokenizer does for
-    /// single-quoted literals: a quote character followed by another quote
-    /// character stands for the second one; a lone one ends the literal.
+    /// Reads `& <string>( <string>)*`, where each string is a single-quoted
+    /// literal or a parenthesized concatenation of literals and
+    /// `[char]0xXXXX` that starts with a literal, as PowerShell evaluates them.
+    /// In a literal, a quote character followed by another quote character
+    /// stands for the second one; a lone one ends the literal.
+    ///
+    /// Also checks that the code is printable ASCII, so that no code page can
+    /// read it differently.
     pub fn invocation(code: &str) -> Result<(String, Vec<String>), String> {
+        if let Some(c) = code.chars().find(|c| !(' '..='~').contains(c)) {
+            return Err(format!("{c:?} is not printable ASCII"));
+        }
         let rest = code.strip_prefix("& ").ok_or("no call operator")?;
         let chars: Vec<char> = rest.chars().collect();
         let mut i = 0;
         let mut items = Vec::new();
         loop {
-            if !chars.get(i).copied().is_some_and(is_single_quote) {
-                return Err(format!("expected a literal at char {i}"));
-            }
-            i += 1;
-            let mut value = String::new();
-            loop {
-                let c = *chars.get(i).ok_or("unterminated literal")?;
-                if is_single_quote(c) {
-                    match chars.get(i + 1) {
-                        Some(&next) if is_single_quote(next) => {
-                            value.push(next);
-                            i += 2;
-                        }
-                        _ => {
-                            i += 1;
-                            break;
-                        }
-                    }
-                } else {
-                    value.push(c);
-                    i += 1;
-                }
-            }
-            items.push(value);
+            items.push(string(&chars, &mut i)?);
             match chars.get(i) {
                 None => break,
                 Some(' ') => i += 1,
@@ -208,6 +193,68 @@ pub mod ps {
         }
         let program = items.remove(0);
         Ok((program, items))
+    }
+
+    fn string(chars: &[char], i: &mut usize) -> Result<String, String> {
+        if chars.get(*i) != Some(&'(') {
+            return literal(chars, i);
+        }
+        *i += 1;
+        if !chars.get(*i).copied().is_some_and(is_single_quote) {
+            return Err("a concatenation must start with a literal".to_owned());
+        }
+        let mut units: Vec<u16> = Vec::new();
+        loop {
+            if chars.get(*i).copied().is_some_and(is_single_quote) {
+                units.extend(literal(chars, i)?.encode_utf16());
+            } else if chars[*i..].starts_with(&['[', 'c', 'h', 'a', 'r', ']', '0', 'x']) {
+                *i += 8;
+                let hex: String = chars
+                    .get(*i..*i + 4)
+                    .ok_or("short [char] cast")?
+                    .iter()
+                    .collect();
+                units.push(u16::from_str_radix(&hex, 16).map_err(|e| format!("{hex}: {e}"))?);
+                *i += 4;
+            } else {
+                return Err(format!("expected a literal or a [char] cast at char {i}"));
+            }
+            match chars.get(*i) {
+                Some('+') => *i += 1,
+                Some(')') => {
+                    *i += 1;
+                    break;
+                }
+                other => return Err(format!("expected + or ) at char {i}, found {other:?}")),
+            }
+        }
+        String::from_utf16(&units).map_err(|e| format!("invalid UTF-16: {e}"))
+    }
+
+    fn literal(chars: &[char], i: &mut usize) -> Result<String, String> {
+        if !chars.get(*i).copied().is_some_and(is_single_quote) {
+            return Err(format!("expected a literal at char {i}"));
+        }
+        *i += 1;
+        let mut value = String::new();
+        loop {
+            let c = *chars.get(*i).ok_or("unterminated literal")?;
+            if is_single_quote(c) {
+                match chars.get(*i + 1) {
+                    Some(&next) if is_single_quote(next) => {
+                        value.push(next);
+                        *i += 2;
+                    }
+                    _ => {
+                        *i += 1;
+                        return Ok(value);
+                    }
+                }
+            } else {
+                value.push(c);
+                *i += 1;
+            }
+        }
     }
 
     /// How PowerShell builds a native program's arguments.

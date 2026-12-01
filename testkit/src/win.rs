@@ -264,8 +264,12 @@ pub fn run_batch(dir: &Path, name: &str, lines: &[String]) -> Result<Vec<Option<
     by_tag(&output, lines.len(), "batch file")
 }
 
-/// Runs each line from one PowerShell script (UTF-8 with BOM, `-File`) after
-/// `preamble`, tagging each run with its index.
+/// Runs each line from one PowerShell script (`-File`) after `preamble`,
+/// tagging each run with its index.
+///
+/// The script is written as UTF-8 without a byte order mark, which Windows
+/// PowerShell 5.1 reads in the ANSI code page: the lines must be ASCII to be
+/// read as written.
 pub fn run_ps_script(
     shell: &str,
     dir: &Path,
@@ -273,7 +277,7 @@ pub fn run_ps_script(
     preamble: &str,
     lines: &[String],
 ) -> Result<Vec<Option<Seen>>, String> {
-    let mut text = format!("\u{feff}{preamble}\r\n");
+    let mut text = format!("{preamble}\r\n");
     for (index, line) in lines.iter().enumerate() {
         text.push_str(&format!("$env:ARGV_ECHO_TAG = '{index}'\r\n{line}\r\n"));
     }
@@ -292,6 +296,17 @@ pub fn run_ps_script(
         .output()
         .map_err(|e| format!("spawn {shell}: {e}"))?;
     by_tag(&output, lines.len(), &format!("{shell} -File {name}"))
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetACP() -> u32;
+}
+
+/// The ANSI code page of this system (1252 on GitHub's runners).
+pub fn ansi_code_page() -> u32 {
+    // SAFETY: GetACP takes no arguments and only returns a number.
+    unsafe { GetACP() }
 }
 
 /// Runs `code` with `shell -Command <code>`.

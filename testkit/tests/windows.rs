@@ -260,4 +260,28 @@ fn harness_detects_known_breakage() {
             "{shell}"
         );
     }
+
+    // Windows PowerShell 5.1 reads a script without a byte order mark in the
+    // ANSI code page. A non-ASCII literal is then misread (U+00D1 is C3 91 in
+    // UTF-8, and 0x91 is a single quote in code page 1252); the crate's
+    // printable-ASCII form is read as written.
+    if win::ansi_code_page() != 65001 {
+        let dir = scratch("canary");
+        let args = strings(["\u{d1}x y", "z"]);
+        let literal = format!("& '{}' '\u{d1}x y' 'z'", p.plain);
+        let outcome = win::run_ps_script("powershell.exe", &dir, "ansi-literal", "", &[literal]);
+        let read_as_written = matches!(
+            &outcome,
+            Ok(seen) if seen[0].as_ref().is_some_and(|s| s.check(None, &args).is_ok())
+        );
+        assert!(
+            !read_as_written,
+            "the ANSI misreading did not show: {outcome:?}"
+        );
+
+        let code = winquote::powershell::join(&p.plain, &args).expect("accepted");
+        let seen =
+            win::run_ps_script("powershell.exe", &dir, "ansi-crate", "", &[code]).expect("runs");
+        assert_eq!(seen[0].as_ref().map(|s| s.check(None, &args)), Some(Ok(())));
+    }
 }

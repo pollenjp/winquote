@@ -108,6 +108,12 @@ pub fn hard_args() -> Vec<String> {
         "¥",
         "\u{1f600}",
         "a\u{1f600} b",
+        // Bytes that a code page other than UTF-8 misreads as quotes: U+00D1 is
+        // C3 91 in UTF-8, and 0x91 is U+2018 in code page 1252; U+3041 ends in
+        // 0x81, which pairs with the next byte in code page 932.
+        "\u{d1};calc;#",
+        "\u{3041}e",
+        "\u{d1}x y",
         // Control characters.
         "\n",
         "a\nb",
@@ -148,6 +154,11 @@ pub fn hard_programs() -> Vec<String> {
         "",
         "a\0.exe",
         "C:\\a\nb\\x.exe",
+        r"C:\Windows\System32\cmd.exe",
+        "cmd",
+        r"C:\t\run.bat\.",
+        r"C:\t\run.bat\x\..",
+        "C:\\Users\\\u{5c71}\u{7530}\\x.exe",
     ]
     .into_iter()
     .map(str::to_owned)

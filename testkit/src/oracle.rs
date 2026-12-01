@@ -42,35 +42,70 @@ fn cmd_char(c: char) -> Option<ErrorKind> {
     }
 }
 
-/// Whether a program names a batch file: in the last path component, `.bat`
-/// or `.cmd` followed only by dots and spaces up to the end or a `:`.
-pub fn names_batch_file(program: &str) -> bool {
-    let lower = program.to_ascii_lowercase();
-    let mut component = lower.rsplit(['\\', '/']).next().unwrap_or("").to_owned();
-    let drive = component.len() >= 2
-        && component.as_bytes()[1] == b':'
-        && component.as_bytes()[0].is_ascii_alphabetic()
-        && !lower.contains(['\\', '/']);
+/// The last path components `program` may resolve to: as written, and after
+/// applying `.`/`..` segments in the two plausible readings of segments made
+/// only of dots and spaces (only `..` goes up, or anything starting with `..`
+/// goes up). Lower-cased, drive designator removed.
+fn last_components(program: &str) -> Vec<String> {
+    let mut lower = program.to_ascii_lowercase();
+    let drive = lower.len() >= 2
+        && lower.as_bytes()[1] == b':'
+        && lower.as_bytes()[0].is_ascii_alphabetic();
     if drive {
-        component.drain(..2);
+        lower.drain(..2);
     }
-    for extension in [".bat", ".cmd"] {
-        let mut from = 0;
-        while let Some(found) = component[from..].find(extension) {
-            let after = &component[from + found + extension.len()..];
-            let rest = after.trim_start_matches(['.', ' ']);
-            if rest.is_empty() || rest.starts_with(':') {
-                return true;
+    let segments: Vec<&str> = lower.split(['\\', '/']).collect();
+    let mut out = vec![segments.last().copied().unwrap_or("").to_owned()];
+    for loose in [false, true] {
+        let mut kept: Vec<&str> = Vec::new();
+        for segment in &segments {
+            let dots_and_spaces = segment.chars().all(|c| c == '.' || c == ' ');
+            let up = *segment == ".." || (loose && dots_and_spaces && segment.starts_with(".."));
+            if up {
+                kept.pop();
+            } else if !dots_and_spaces {
+                kept.push(segment);
             }
-            from += found + 1;
+        }
+        if let Some(last) = kept.last() {
+            out.push((*last).to_owned());
         }
     }
-    false
+    out
+}
+
+/// Whether a program names a batch file: in a possible last path component,
+/// `.bat` or `.cmd` followed only by dots and spaces up to the end or a `:`.
+pub fn names_batch_file(program: &str) -> bool {
+    last_components(program).iter().any(|component| {
+        [".bat", ".cmd"].iter().any(|extension| {
+            let mut from = 0;
+            while let Some(found) = component[from..].find(extension) {
+                let after = &component[from + found + extension.len()..];
+                let rest = after.trim_start_matches(['.', ' ']);
+                if rest.is_empty() || rest.starts_with(':') {
+                    return true;
+                }
+                from += found + 1;
+            }
+            false
+        })
+    })
+}
+
+/// Whether a program names cmd.exe: a possible last path component that is
+/// `cmd` or `cmd.exe`, ignoring trailing dots and spaces and a stream after `:`.
+pub fn names_cmd_exe(program: &str) -> bool {
+    last_components(program).iter().any(|component| {
+        let name = component.split(':').next().unwrap_or("");
+        let name = name.trim_end_matches(['.', ' ']);
+        name == "cmd" || name == "cmd.exe"
+    })
 }
 
 /// The error `join` must return, or `None` if it must succeed. Reports the
 /// first problem: the program first (empty, then its first refused character,
-/// then a batch file), then each argument in order.
+/// then cmd.exe, then a batch file), then each argument in order.
 pub fn expected(module: Module, program: &str, args: &[String]) -> Option<ErrorKind> {
     if program.is_empty() {
         return Some(ErrorKind::EmptyProgram);
@@ -85,6 +120,9 @@ pub fn expected(module: Module, program: &str, args: &[String]) -> Option<ErrorK
         if kind.is_some() {
             return kind;
         }
+    }
+    if names_cmd_exe(program) {
+        return Some(ErrorKind::CmdExe);
     }
     if names_batch_file(program) {
         return Some(ErrorKind::BatchFile);

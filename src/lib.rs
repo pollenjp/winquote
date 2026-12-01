@@ -48,9 +48,10 @@
 //! (C and C++ with the Microsoft or Universal C runtime, Rust, Go, .NET,
 //! Python). Programs that parse the command line themselves, or read it
 //! through the ANSI APIs in a legacy code page (where Windows' best-fit
-//! conversion can turn `＂` into `"`), are outside the guarantee. Batch files
-//! are refused: cmd.exe reads their arguments with other rules, and
-//! [`std::process::Command`] already handles them. With cmd.exe and
+//! conversion can turn `＂` into `"`), are outside the guarantee. cmd.exe
+//! itself and batch files are refused as the program: cmd.exe reads their
+//! arguments with other rules ([`std::process::Command`] handles batch files,
+//! and [`cmd`] builds lines for cmd.exe). With cmd.exe and
 //! PowerShell, pass the program as a full path with its extension, so that it
 //! cannot resolve to a batch file, an alias or a function.
 

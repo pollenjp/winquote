@@ -10,7 +10,23 @@
 //! `cmd.exe /d /s /c "<S>"`, `cmd.exe /d /c "<S>"`, `cmd.exe /d /c <S>` and
 //! `cmd.exe /d /s /c <S>`, after `&&`, inside a parenthesized block, with
 //! delayed expansion or command extensions on or off, and as a line in a batch
-//! file (saved in the code page cmd.exe reads it with).
+//! file.
+//!
+//! # cmd.exe must read the string exactly once
+//!
+//! Carets escape one reading. Where cmd.exe reads a command twice, the second
+//! reading sees the special characters unescaped, so these are outside the
+//! guarantee:
+//!
+//! - a parenthesized block on either side of a pipe (`(<S>) | more`), which
+//!   cmd.exe hands to a new cmd.exe;
+//! - the command of `for /f ... in ('<S>')`;
+//! - `<S>` as the argument of another `cmd /c` (in a batch file or elsewhere).
+//!
+//! A batch file must be saved in the code page cmd.exe reads it with (or as
+//! UTF-8 after `chcp 65001`), and the string must not be converted to an ANSI
+//! code page with best-fit mapping: a misread byte or a best-fit character such
+//! as `＆` can become an operator.
 //!
 //! # How the string is built
 //!
@@ -44,10 +60,9 @@
 //!   in a batch file.
 //! - NUL ([`ErrorKind::Nul`]).
 //!
-//! The program also may not be empty, contain `"` or name a batch file. If you
-//! need `%` or `!`, use the [`powershell`](crate::powershell) or
-//! [`msvcrt`] module instead, or a short (8.3) path for the
-//! program.
+//! The program also may not be empty, contain `"`, be cmd.exe or name a batch
+//! file. If you need `%` or `!`, use the [`powershell`](crate::powershell) or
+//! [`msvcrt`] module instead, or a short (8.3) path for the program.
 //!
 //! ```
 //! use winquote::cmd;
@@ -101,8 +116,8 @@ pub fn quote(arg: &str) -> Result<String, Error> {
 ///
 /// # Errors
 ///
-/// - [`ErrorKind::EmptyProgram`], [`ErrorKind::QuoteInProgram`] or
-///   [`ErrorKind::BatchFile`] for the program.
+/// - [`ErrorKind::EmptyProgram`], [`ErrorKind::QuoteInProgram`],
+///   [`ErrorKind::CmdExe`] or [`ErrorKind::BatchFile`] for the program.
 /// - [`ErrorKind::Percent`], [`ErrorKind::Exclamation`],
 ///   [`ErrorKind::ControlCharacter`] or [`ErrorKind::Nul`] for the program or
 ///   an argument.

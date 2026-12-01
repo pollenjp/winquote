@@ -75,11 +75,18 @@ fn powershell_model_matches_observations() {
     );
 
     assert_eq!(
-        ps::invocation("& 'p' 'a\u{2019}\u{2019}b' 'it''s'"),
-        Ok(("p".to_owned(), v(&["a\u{2019}b", "it's"])))
+        ps::invocation("& 'p' ('a'+[char]0x2019+'b') 'it''s' (''+[char]0xD83D+[char]0xDE00)"),
+        Ok(("p".to_owned(), v(&["a\u{2019}b", "it's", "\u{1f600}"])))
+    );
+    assert_eq!(
+        ps::invocation("& ('C:\\'+[char]0x65E5+'\\x.exe') 'a'"),
+        Ok(("C:\\\u{65e5}\\x.exe".to_owned(), v(&["a"])))
     );
     assert!(ps::invocation("& 'p' 'a'b'").is_err());
-    assert!(ps::invocation("& 'p' 'a\u{2019}b'").is_err());
+    // Not printable ASCII: a code page could read it differently.
+    assert!(ps::invocation("& 'p' 'a\u{2019}\u{2019}b'").is_err());
+    // `[char] + [char]` adds numbers in PowerShell.
+    assert!(ps::invocation("& 'p' ([char]0x41+[char]0x42)").is_err());
     assert!(ps::invocation("'p' 'a'").is_err());
 }
 

@@ -22,6 +22,12 @@ pub enum ErrorKind {
     /// files through cmd.exe, which reads their arguments with other rules.
     /// [`std::process::Command`] handles batch files.
     BatchFile,
+    /// The program is cmd.exe itself. cmd.exe does not split its command line
+    /// with the C runtime rules: after `/c` it runs the rest as a command, so
+    /// `&` in an argument would start a second command. To run something
+    /// through cmd.exe, build the line with [`cmd::join`](crate::cmd::join) and
+    /// pass it as `cmd.exe /d /s /c "<line>"`.
+    CmdExe,
     /// cmd.exe: `%`. cmd.exe expands `%name%` before anything else, inside
     /// quotes too, and no escape works in every context.
     Percent,
@@ -58,6 +64,9 @@ impl fmt::Display for ErrorKind {
             }
             ErrorKind::BatchFile => {
                 "the program is a batch file, whose arguments cmd.exe reads with other rules"
+            }
+            ErrorKind::CmdExe => {
+                "the program is cmd.exe, which does not read its arguments with the C runtime rules"
             }
             ErrorKind::Percent => {
                 "cmd.exe expands `%` even inside quotes, and no escape works in every context"

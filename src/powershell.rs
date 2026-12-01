@@ -12,9 +12,13 @@
 //! - `&` is the call operator. Without it, a line that starts with a quoted
 //!   path is an expression and the arguments after it are a parser error.
 //! - Every string is a single-quoted literal, in which PowerShell expands
-//!   nothing (`$`, `` ` `` and `%` are plain characters). PowerShell treats
-//!   `‘ ’ ‚ ‛` (U+2018 to U+201B) as single quotes as well, so each of the five
-//!   is doubled, as PowerShell itself does.
+//!   nothing (`$`, `` ` `` and `%` are plain characters); `'` is doubled.
+//! - The output contains only printable ASCII. A string with any other
+//!   character (non-ASCII, tab, line feed) becomes a concatenation such as
+//!   `('caf'+[char]0x00E9)`. Windows PowerShell 5.1 reads a script file without
+//!   a byte order mark in the ANSI code page, where the UTF-8 bytes of a
+//!   character like `Ñ` include `‘`, which PowerShell treats as a single quote;
+//!   plain ASCII reads the same in every code page.
 //!
 //! # Refused arguments
 //!
@@ -34,8 +38,9 @@
 //!   and passes every later argument without quotes;
 //! - NUL is refused ([`ErrorKind::Nul`]).
 //!
-//! The program also may not be empty, contain `"` or name a batch file. Use a
-//! full path: a bare name may resolve to an alias or a function first.
+//! The program also may not be empty, contain `"`, be cmd.exe or name a batch
+//! file. Use a full path: a bare name may resolve to an alias or a function
+//! first.
 //!
 //! PowerShell's exit code after `-Command` is 1 when the program fails, not the
 //! program's own exit code. Append `; exit $LASTEXITCODE` to pass it through:
@@ -56,6 +61,8 @@
 //! [`ErrorKind::StopParsingToken`]: crate::ErrorKind::StopParsingToken
 //! [`ErrorKind::Nul`]: crate::ErrorKind::Nul
 
+use core::fmt::Write as _;
+
 use crate::error::{Error, ErrorKind, Position};
 use crate::program;
 
@@ -74,13 +81,14 @@ use crate::program;
 ///
 /// assert_eq!(powershell::quote("plain")?, "'plain'");
 /// assert_eq!(powershell::quote("it's $HOME")?, "'it''s $HOME'");
+/// assert_eq!(powershell::quote("café")?, "('caf'+[char]0x00E9)");
 /// assert_eq!(powershell::quote("").unwrap_err().kind(), winquote::ErrorKind::EmptyArgument);
 /// # Ok::<(), winquote::Error>(())
 /// ```
 pub fn quote(arg: &str) -> Result<String, Error> {
     check_arg(arg)?;
     let mut out = String::with_capacity(arg.len() + 2);
-    push_literal(&mut out, arg);
+    push_string(&mut out, arg);
     Ok(out)
 }
 
@@ -89,7 +97,8 @@ pub fn quote(arg: &str) -> Result<String, Error> {
 /// # Errors
 ///
 /// - [`ErrorKind::EmptyProgram`], [`ErrorKind::QuoteInProgram`],
-///   [`ErrorKind::BatchFile`] or [`ErrorKind::Nul`] for the program.
+///   [`ErrorKind::CmdExe`], [`ErrorKind::BatchFile`] or [`ErrorKind::Nul`] for
+///   the program.
 /// - The errors of [`quote`] for an argument.
 ///
 /// [`Error::position`] tells which input was refused.
@@ -111,12 +120,12 @@ where
     program::check(program, |c| (c == '\0').then_some(ErrorKind::Nul))?;
     let mut out = String::with_capacity(program.len() + 4);
     out.push_str("& ");
-    push_literal(&mut out, program);
+    push_string(&mut out, program);
     for (index, arg) in args.into_iter().enumerate() {
         let arg = arg.as_ref();
         check_arg(arg).map_err(|error| error.at(Position::Argument(index)))?;
         out.push(' ');
-        push_literal(&mut out, arg);
+        push_string(&mut out, arg);
     }
     Ok(out)
 }
@@ -154,12 +163,57 @@ fn is_net_whitespace(c: char) -> bool {
     c.is_whitespace() || c == '\u{180e}'
 }
 
-/// Appends `s` as a single-quoted PowerShell literal.
+/// Printable ASCII, the only characters written as they are.
+fn is_plain(c: char) -> bool {
+    (' '..='~').contains(&c)
+}
+
+/// Appends `s` as a PowerShell expression made only of printable ASCII: a
+/// single-quoted literal, or a parenthesized concatenation of literals and
+/// `[char]0xXXXX` (one per UTF-16 code unit). The concatenation always starts
+/// with a literal, so that `+` joins strings (`[char] + [char]` would add
+/// numbers).
+fn push_string(out: &mut String, s: &str) {
+    if s.chars().all(is_plain) {
+        push_literal(out, s);
+        return;
+    }
+    out.push('(');
+    let mut run_start = 0;
+    let mut started = false;
+    for (index, c) in s.char_indices() {
+        if is_plain(c) {
+            continue;
+        }
+        let run = &s[run_start..index];
+        if !run.is_empty() || !started {
+            if started {
+                out.push('+');
+            }
+            push_literal(out, run);
+            started = true;
+        }
+        for unit in c.encode_utf16(&mut [0; 2]) {
+            // Writing to a String cannot fail.
+            let _ = write!(out, "+[char]0x{unit:04X}");
+        }
+        run_start = index + c.len_utf8();
+    }
+    let run = &s[run_start..];
+    if !run.is_empty() {
+        out.push('+');
+        push_literal(out, run);
+    }
+    out.push(')');
+}
+
+/// Appends printable ASCII `s` as a single-quoted literal.
 fn push_literal(out: &mut String, s: &str) {
+    debug_assert!(s.chars().all(is_plain));
     out.push('\'');
     for c in s.chars() {
         out.push(c);
-        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+        if c == '\'' {
             out.push(c);
         }
     }
@@ -187,19 +241,47 @@ mod tests {
         assert_eq!(q(" "), "' '");
         assert_eq!(q("$x `y %z% !w"), "'$x `y %z% !w'");
         assert_eq!(q(r"C:\dir\"), r"'C:\dir\'");
-        assert_eq!(q("a\nb"), "'a\nb'");
         assert_eq!(q("--%x"), "'--%x'");
         assert_eq!(q("--"), "'--'");
         assert_eq!(q("-x:y z"), "'-x:y z'");
+        assert_eq!(q("it's"), "'it''s'");
+        assert_eq!(q("'"), "''''");
     }
 
     #[test]
-    fn single_quote_characters_are_doubled() {
-        assert_eq!(q("it's"), "'it''s'");
-        assert_eq!(q("'"), "''''");
+    fn other_characters_become_char_casts() {
+        assert_eq!(q("café"), "('caf'+[char]0x00E9)");
+        assert_eq!(q("é"), "(''+[char]0x00E9)");
+        assert_eq!(q("éa"), "(''+[char]0x00E9+'a')");
+        assert_eq!(q("a\nb"), "('a'+[char]0x000A+'b')");
+        assert_eq!(q("\t"), "(''+[char]0x0009)");
+        assert_eq!(q("a\u{7f}"), "('a'+[char]0x007F)");
+        assert_eq!(q("日本"), "(''+[char]0x65E5+[char]0x672C)");
+        assert_eq!(q("\u{1f600}"), "(''+[char]0xD83D+[char]0xDE00)");
+        assert_eq!(q("a\u{2019}'b"), "('a'+[char]0x2019+'''b')");
         for c in ['\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'] {
-            assert_eq!(q(&format!("a{c}b")), format!("'a{c}{c}b'"));
+            assert_eq!(q(&format!("{c}")), format!("(''+[char]0x{:04X})", c as u32));
         }
+    }
+
+    #[test]
+    fn output_is_printable_ascii() {
+        for arg in [
+            "Ñ;calc;#",
+            "ぁe",
+            "a\u{2019}b",
+            "\u{ff02}x",
+            "a\r\nb",
+            "x\u{a0}y",
+        ] {
+            let code = q(arg);
+            assert!(code.chars().all(is_plain), "{code:?}");
+        }
+        let code = join("C:\\Users\\\u{5c71}\u{7530}\\x.exe", ["\u{1f600}"]).unwrap();
+        assert_eq!(
+            code,
+            r"& ('C:\Users\'+[char]0x5C71+[char]0x7530+'\x.exe') (''+[char]0xD83D+[char]0xDE00)"
+        );
     }
 
     #[test]
@@ -244,6 +326,9 @@ mod tests {
         let error = join("x.cmd", ["a"]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::BatchFile);
         assert_eq!(error.position(), Some(Position::Program));
+
+        let error = join("cmd", ["/c", "x"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::CmdExe);
 
         // A program may end with a backslash or contain spaces: argv[0] is not
         // passed through PowerShell's argument stage.

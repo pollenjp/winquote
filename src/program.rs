@@ -19,7 +19,8 @@ pub(crate) fn first_refused(
 /// Checks a program name. `rule` refuses the characters that the module
 /// cannot pass (it must refuse NUL); `"` is refused here.
 ///
-/// Order: empty, then the first refused character, then batch files.
+/// Order: empty, then the first refused character, then cmd.exe, then batch
+/// files.
 pub(crate) fn check(program: &str, rule: impl Fn(char) -> Option<ErrorKind>) -> Result<(), Error> {
     let result = if program.is_empty() {
         Err(Error::new(ErrorKind::EmptyProgram))
@@ -29,7 +30,9 @@ pub(crate) fn check(program: &str, rule: impl Fn(char) -> Option<ErrorKind>) -> 
             _ => rule(c),
         })
         .and_then(|()| {
-            if names_batch_file(program) {
+            if names_cmd_exe(program) {
+                Err(Error::new(ErrorKind::CmdExe))
+            } else if names_batch_file(program) {
                 Err(Error::new(ErrorKind::BatchFile))
             } else {
                 Ok(())
@@ -39,25 +42,69 @@ pub(crate) fn check(program: &str, rule: impl Fn(char) -> Option<ErrorKind>) -> 
     result.map_err(|error| error.at(Position::Program))
 }
 
-/// Best-effort check whether `program` names a batch file.
+/// The file names `program` may refer to, for the best-effort checks below.
 ///
-/// Windows ignores trailing dots and spaces in file names, and a name can carry
-/// an alternate data stream after `:`, so `x.bat.`, `x.bat ` and
-/// `x.cmd::$DATA` all count. A name resolved through `PATHEXT` cannot be seen.
-pub(crate) fn names_batch_file(program: &str) -> bool {
+/// Windows applies `.` and `..` segments and drops trailing dots and spaces
+/// before it opens a path, and the exact rules for unusual segments (`...`,
+/// `.. `) are not documented. Every plausible reading is returned, so that a
+/// check refuses the program if any reading names a file it refuses.
+fn file_names(program: &str) -> Vec<&str> {
     let bytes = program.as_bytes();
-    let rest = if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+    let path = if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         &program[2..]
     } else {
         program
     };
-    let name = rest.rsplit(['\\', '/']).next().unwrap_or(rest);
-    name.split(':').any(|piece| {
-        let piece = piece.trim_end_matches(['.', ' ']).as_bytes();
-        piece.len() >= 4 && {
-            let extension = &piece[piece.len() - 4..];
-            extension.eq_ignore_ascii_case(b".bat") || extension.eq_ignore_ascii_case(b".cmd")
+    let mut names = Vec::with_capacity(3);
+    names.extend(path.rsplit(['\\', '/']).next());
+    // Readings of segments made only of dots and spaces: only `..` goes up, or
+    // anything starting with `..` goes up. Every other such segment stays put.
+    for dot_dot_like in [false, true] {
+        let mut stack: Vec<&str> = Vec::new();
+        for segment in path.split(['\\', '/']) {
+            let only_dots_and_spaces = segment.trim_end_matches(['.', ' ']).is_empty();
+            if segment == ".."
+                || (dot_dot_like && only_dots_and_spaces && segment.starts_with(".."))
+            {
+                stack.pop();
+            } else if !only_dots_and_spaces {
+                stack.push(segment);
+            }
         }
+        names.extend(stack.last().copied());
+    }
+    names
+}
+
+/// The pieces of a file name: the name, then alternate data streams after
+/// `:`, each without trailing dots and spaces (Windows ignores them).
+fn pieces(name: &str) -> impl Iterator<Item = &str> {
+    name.split(':')
+        .map(|piece| piece.trim_end_matches(['.', ' ']))
+}
+
+/// Best-effort check whether `program` names a batch file (`.bat` or `.cmd`,
+/// including `x.bat.`, `x.bat `, `x.cmd::$DATA` and `x.bat\.`). A name resolved
+/// through `PATHEXT` cannot be seen.
+pub(crate) fn names_batch_file(program: &str) -> bool {
+    file_names(program)
+        .into_iter()
+        .flat_map(pieces)
+        .any(|piece| {
+            let piece = piece.as_bytes();
+            piece.len() >= 4 && {
+                let extension = &piece[piece.len() - 4..];
+                extension.eq_ignore_ascii_case(b".bat") || extension.eq_ignore_ascii_case(b".cmd")
+            }
+        })
+}
+
+/// Best-effort check whether `program` names cmd.exe (`cmd` or `cmd.exe` in
+/// any directory and any case). A renamed copy cannot be seen.
+pub(crate) fn names_cmd_exe(program: &str) -> bool {
+    file_names(program).into_iter().any(|name| {
+        let name = pieces(name).next().unwrap_or("");
+        name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe")
     })
 }
 
@@ -84,6 +131,12 @@ mod tests {
             "dir/x.cmd",
             r"\\?\C:\x.bat",
             r"C:\Users\alice\run.cmd",
+            r"C:\t\run.bat\.",
+            r"C:\t\run.bat\x\..",
+            r"C:\t\run.bat\x\.. ",
+            r"C:\t\run.bat\...",
+            r"C:\t\x.exe\..\run.bat",
+            ".bat",
         ] {
             assert!(names_batch_file(program), "{program:?}");
         }
@@ -99,6 +152,7 @@ mod tests {
             "x.exe",
             "x",
             r".bat-files\x.exe",
+            r"C:\t\run.bat\x.exe",
             "C:",
             "",
         ] {
@@ -107,7 +161,27 @@ mod tests {
     }
 
     #[test]
-    fn check_reports_empty_quote_nul_and_batch() {
+    fn cmd_exe_is_detected() {
+        for program in [
+            "cmd",
+            "cmd.exe",
+            "CMD.EXE",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows\System32\cmd",
+            "cmd.exe.",
+            "cmd.exe::$DATA",
+            r"C:\Windows\System32\cmd.exe\.",
+            "C:cmd.exe",
+        ] {
+            assert!(names_cmd_exe(program), "{program:?}");
+        }
+        for program in ["cmdx.exe", "cmd.exe.exe", r"cmd\x.exe", "pwsh.exe", "xcmd"] {
+            assert!(!names_cmd_exe(program), "{program:?}");
+        }
+    }
+
+    #[test]
+    fn check_reports_empty_quote_nul_cmd_and_batch() {
         let error = check("", nul_only).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::EmptyProgram);
         assert_eq!(error.position(), Some(Position::Program));
@@ -123,6 +197,9 @@ mod tests {
         let error = check("x.bat", nul_only).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::BatchFile);
         assert_eq!(error.offset(), None);
+
+        let error = check(r"C:\Windows\System32\cmd.exe", nul_only).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::CmdExe);
 
         assert!(check(r"C:\Program Files\x.exe", nul_only).is_ok());
     }
