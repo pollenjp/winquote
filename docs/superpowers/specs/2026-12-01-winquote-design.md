@@ -168,9 +168,10 @@ Refuses: NUL (and the program rules in 5.1).
 
 Reader: cmd.exe, parsing the string as a command line, then the program's C
 runtime. The string works in each of `cmd.exe /d /s /c "<S>"`,
-`cmd.exe /d /c "<S>"`, `cmd.exe /d /c <S>`, `cmd.exe /d /s /c <S>`, at an
-interactive prompt, after `&&` and inside a parenthesized block, and as a line
-in a batch file.
+`cmd.exe /d /c "<S>"`, `cmd.exe /d /c <S>`, `cmd.exe /d /s /c <S>`, after
+`&&` and inside a parenthesized block, and as a line in a batch file (all
+tested). Typing it at an interactive prompt is not promised: a tab inside an
+argument starts file-name completion there.
 
 cmd.exe must read the string exactly once: carets escape one reading. A
 parenthesized block on either side of a pipe (handed to a new cmd.exe), the
@@ -217,6 +218,15 @@ Refuses, in the program and in arguments:
   command); a carriage return is removed; Ctrl-Z (U+001A) ends the line in a
   batch file (verified: the rest ran as a command).
 
+Also refused: a line from `join`, or a token from `quote`, longer than 8,189
+bytes of UTF-8 (`TooLong`; added after the final review). cmd.exe takes at
+most 8,191 characters per command line; two are kept for the quotes of
+`/s /c "<S>"`. It refuses longer `/c` lines, and a longer line in a batch file
+may be split, with the rest run as a command. UTF-8 bytes are never fewer than
+UTF-16 code units or the bytes of any code page a batch file may be saved in,
+so the bound holds for every reading. `join` reports the input that crossed
+the limit.
+
 ### 5.4 `powershell`
 
 Reader: PowerShell (Windows PowerShell 5.1 or PowerShell 7) parsing the string
@@ -233,11 +243,14 @@ string(s) is printable ASCII only (U+0020 to U+007E):
 
 - If every character of s is printable ASCII: `'` + s with `'` doubled + `'`.
   Nothing is expanded inside single quotes (`$`, backtick, `%`).
-- Otherwise a parenthesized concatenation of such literals (runs of printable
-  ASCII) and `[char]0xXXXX` (one per UTF-16 code unit of every other
+- Otherwise a subexpression `$(…)` concatenating such literals (runs of
+  printable ASCII) and `[char]0xXXXX` (one per UTF-16 code unit of every other
   character), always starting with a literal (`''` if needed), because
   `[char] + [char]` adds numbers in PowerShell: `café` becomes
-  `('caf'+[char]0x00E9)`, an emoji `(''+[char]0xD83D+[char]0xDE00)`.
+  `$('caf'+[char]0x00E9)`, an emoji `$(''+[char]0xD83D+[char]0xDE00)`. A
+  subexpression rather than parentheses: text glued in front stays one
+  argument (`--x=$(…)`), while `--x=(…)` is two (checked with pwsh). The
+  tokens are still meant to be used as whole arguments (documented).
 
 Why ASCII: PowerShell treats `‘ ’ ‚ ‛` (U+2018 to U+201B) as single quotes.
 Windows PowerShell 5.1 reads a script without a byte order mark in the ANSI
@@ -299,7 +312,7 @@ impl Error {
 #[non_exhaustive]
 pub enum ErrorKind {
     Nul, EmptyProgram, QuoteInProgram, BatchFile, CmdExe,  // all modules
-    Percent, Exclamation, ControlCharacter,                // cmd
+    Percent, Exclamation, ControlCharacter, TooLong,       // cmd
     EmptyArgument, QuoteInArgument, TrailingBackslash, StopParsingToken, // powershell
 }
 
@@ -380,14 +393,19 @@ program that prints its command line and its argv as parsed by Rust's `std`,
   arguments, `join` succeeds exactly when no refusal rule applies (an
   independent oracle), and every model then reads back the arguments.
 - Windows round trips (`testkit/tests/windows.rs`, CI only): known hard cases,
-  200 arguments, a long argument and seeded random cases through `CreateProcessW`
-  (msvcrt); cmd.exe in the four `/c` forms, with `/v:on`, with `/e:off`, and
+  200 arguments, a long argument (for cmd also a line of 8,100 bytes) and
+  seeded random cases through `CreateProcessW` (msvcrt); cmd.exe in the four
+  `/c` forms, with `/v:on`, with `/e:off`, after `&&`, inside `if … ( )`, and
   from a batch file (cmd); powershell.exe and pwsh.exe from a script file
   without a byte order mark and from `-Command`, pwsh also under Legacy,
   Standard and Windows (powershell). The programs are copies of argv-echo in
   directories whose names contain special and non-ASCII characters. Each case
   checks the argv seen by Rust's `std`, `CommandLineToArgvW` and the Universal
-  CRT.
+  CRT; a run fails on any other output, on stderr, and on a second report.
+- The program checks against Windows itself: every hard and constructed program
+  path (prefixes × names × `.`/`..`/dot/space/stream suffixes) that
+  `GetFullPathNameW` normalizes to a batch file or cmd.exe must be refused by
+  every module.
 - The harness must also fail on strings known to be read wrongly: the original
   form without `@`, a trailing backslash that is not doubled, what Windows
   PowerShell 5.1 mangles, `--%`, and a non-ASCII literal in a script without a
@@ -417,9 +435,10 @@ they can be checked.
 - Refuse batch-file programs and cmd.exe itself in every module (best effort,
   5.6).
 - Neither the `%cd:~,%` trick nor forced Legacy mode (2, 5.4).
-- PowerShell: the output is printable ASCII, with `[char]` casts for every
-  other character (5.4). Control characters other than NUL are accepted and
-  written as casts.
+- PowerShell: the output is printable ASCII, with `[char]` casts in a
+  subexpression for every other character (5.4). Control characters other than
+  NUL are accepted and written as casts.
+- cmd: lines and tokens over 8,189 UTF-8 bytes are refused (5.3).
 - MSRV 1.85, the first release with edition 2024.
 - A small seeded generator instead of `proptest`: no dev-dependencies, and the
   Windows round trips must batch many cases into one shell process, which does
@@ -445,11 +464,14 @@ they can be checked.
 - cmd.exe reading the string twice: a parenthesized block on either side of a
   pipe, `for /f ('…')`, `cmd /c` nested in another command (5.3).
 - cmd.exe: `%` and `!` cannot be passed at all. Use the `powershell` or
-  `msvcrt` module, or 8.3 short paths for programs, when they matter.
+  `msvcrt` module when they matter (8.3 short names can contain `%` and `!`
+  too, so they are no way around it).
 - PowerShell: empty arguments, `"`, whitespace with a trailing backslash, and
   `--%` cannot be passed in a way that every PowerShell version agrees on.
-- Length limits are not checked: 32,767 UTF-16 code units for a command line,
-  8,191 for cmd.exe.
+- Length: `cmd` refuses lines over 8,189 bytes; the others leave the 32,767
+  UTF-16 code units of a command line to the caller. The PowerShell form spends
+  about 15 characters per non-ASCII character, so a `-Command` with a few
+  thousand of them fails to start (safely).
 - Exit codes through `-Command` need `; exit $LASTEXITCODE`.
 
 ## 9. Left to the builder
@@ -478,3 +500,30 @@ everything it raised; nothing changed the approved approach.
   cmd.exe itself passed as a program: both are refused now (5.1, 5.6).
 - U+180E: already part of the whitespace set for the trailing-backslash rule
   (5.4).
+
+## 11. Final review
+
+A fresh reviewer read the whole branch. It found no input for which a module
+returns a string that the documented readers read as different arguments, and
+checked the PowerShell output with a real pwsh (parse and evaluation stage).
+What it raised, and what was done:
+
+- A batch line longer than cmd.exe's limit may be split and the rest run:
+  `cmd` refuses lines and tokens over 8,189 bytes (5.3).
+- `--opt=` glued to a non-ASCII PowerShell token became two arguments: the
+  concatenation is now a subexpression `$(…)`, and the docs say to quote whole
+  arguments (5.4).
+- The docs promised the `&&`, block and prompt forms of cmd.exe without tests:
+  the first two are in the Windows round trips now; the prompt is no longer
+  promised (a tab starts completion there) (5.3, 6.2).
+- "Use an 8.3 short path" does not avoid `%` or `!`: removed (8).
+- `CommandExt::raw_arg` takes `quote`, not `join` (Rust writes the program
+  itself), and the ANSI `system()` needs a correct ANSI conversion: the docs say
+  so and point to `_wsystem` (README, module docs).
+- The harness ignored stray output and stderr and could overwrite duplicate
+  reports, and the batch check's oracle restated the crate's own reading: the
+  harness now fails on all three, and a Windows test checks the program checks
+  against `GetFullPathNameW` (6.2).
+- The PowerShell form's growth with non-ASCII text is documented (8).
+- CI jobs got time limits; the crate category `os::windows-apis` (meant for
+  API bindings) was dropped.
