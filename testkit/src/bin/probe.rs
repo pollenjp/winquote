@@ -143,104 +143,36 @@ mod imp {
         let me = std::env::current_exe().unwrap();
         let echo = me.with_file_name("argv-echo.exe");
         let base = PathBuf::from(std::env::var("RUNNER_TEMP").unwrap_or_else(|_| ".".into()))
-            .join("wqprobe");
+            .join("wqprobe2");
         let plain = copy_echo(&echo, &base.join("plain"));
-        let spaced = copy_echo(&echo, &base.join("a b"));
-        let special = copy_echo(
-            &echo,
-            &base.join("wq a&b (c)^d$e@f'g`h~k;l,m=n+o#p{q}r \u{2019}\u{2018}"),
-        );
-        let bracket = copy_echo(&echo, &base.join("wq [x] y"));
-        let pct = copy_echo(&echo, &base.join("wq %USERNAME% !OS! x"));
-        let quotes = copy_echo(&echo, &base.join("wq \u{2019}\u{2018}\u{201a}\u{201b}'"));
         let p = |x: &PathBuf| x.display().to_string();
-
-        println!("##### versions");
-        ps("powershell.exe", "version", "$PSVersionTable.PSVersion.ToString()");
-        ps("pwsh.exe", "version", "$PSVersionTable.PSVersion.ToString(); $PSNativeCommandArgumentPassing");
-        cmd("ver", "/d /c ver");
-
-        println!("##### cmd: the @ prefix and the /c quote rules");
-        let sp = p(&special);
-        let s1 = format!("@\"{sp}\" ^\"x y^\" a^&b");
-        cmd("@ prefix, unwrapped /c S", &format!("/d /c {s1}"));
-        cmd("@ prefix, /s /c \"S\"", &format!("/d /s /c \"{s1}\""));
-        cmd("@ prefix, /c \"S\"", &format!("/d /c \"{s1}\""));
-        cmd("@ prefix, /s /c S", &format!("/d /s /c {s1}"));
-        let s0 = format!("\"{sp}\" ^\"x y^\" a^&b");
-        cmd("no @, unwrapped /c S (expected to break)", &format!("/d /c {s0}"));
-        cmd("no @, /s /c \"S\"", &format!("/d /s /c \"{s0}\""));
         let pl = p(&plain);
-        cmd("@ plain path no args unwrapped", &format!("/d /c @\"{pl}\""));
-        let spc = p(&spaced);
-        cmd("@ spaced path no args unwrapped (rule 1 case)", &format!("/d /c @\"{spc}\""));
-        cmd("@ spaced path no args wrapped", &format!("/d /c \"@\"{spc}\"\""));
-        cmd("no @ spaced path no args unwrapped", &format!("/d /c \"{spc}\""));
+        let e = sq(&pl);
 
-        println!("##### cmd: caret-escaped CRT tokens");
-        cmd(
-            "carets",
-            &format!(
-                "/d /s /c \"@\"{pl}\" ^\"a b^\" ^\"a\\^\"b^\" a^&b ^\"a^&b c^\" ^^ ^(x^) ^<^>^| ^\"^\" ^\"a b\\\\^\" x\\ ^@y\""
-            ),
-        );
-        cmd(
-            "delimiters at tail start and bare",
-            &format!("/d /s /c \"@\"{pl}\" =a ,b ;c d=e f,g h;i\""),
-        );
-        cmd("delimiter first: comma", &format!("/d /s /c \"@\"{pl}\" ,b\""));
-        cmd("delimiter first: semicolon", &format!("/d /s /c \"@\"{pl}\" ;c\""));
-        cmd("delimiter first: equals", &format!("/d /s /c \"@\"{pl}\" =a\""));
-        cmd("spaces and tabs between args", &format!("/d /s /c \"@\"{pl}\"   a \t b\""));
-        cmd("no space after program", &format!("/d /s /c \"@\"{pl}\"x\""));
-        cmd("quoted builtin echo", "/d /s /c \"@\"echo\" hi\"");
-        cmd("quoted builtin dir", "/d /s /c \"@\"dir\" /b\"");
-        cmd("/v:on without !", &format!("/d /v:on /s /c \"@\"{pl}\" ^\"a b^\" a^&b ^^x\""));
-        cmd("/e:off", &format!("/d /e:off /s /c \"@\"{pl}\" ^\"a b^\" a^&b ^^x\""));
-        cmd("non-ASCII", &format!("/d /s /c \"@\"{pl}\" ^\"日本 語^\" é ＂x\""));
+        println!("##### cmd: quoted builtins");
+        cmd("quoted ver", "/d /s /c \"@\"ver\"\"");
+        cmd("quoted vol", "/d /s /c \"@\"vol\"\"");
+        cmd("quoted cd", "/d /s /c \"@\"cd\"\"");
+        cmd("bare ver", "/d /s /c \"@ver\"");
+        cmd("where echo", "/d /s /c \"where echo & where dir\"");
 
-        println!("##### cmd: percent and exclamation (info)");
-        cmd("%cd:~,% hack", &format!("/d /s /c \"@\"{pl}\" a%%cd:~,%PATH%%cd:~,%b\""));
-        cmd("caret percent", &format!("/d /s /c \"@\"{pl}\" ^%PATH^% ^%NOPE^%\""));
-        cmd("percent in quotes", &format!("/d /s /c \"@\"{pl}\" \"%OS%\" %OS% %NOPE%\""));
-        let pc = p(&pct);
-        cmd("program path with % and ! (v:off)", &format!("/d /s /c \"@\"{pc}\" x\""));
-        cmd("program path with % and ! (v:on)", &format!("/d /v:on /s /c \"@\"{pc}\" x\""));
-        cmd("! in arg v:on", &format!("/d /v:on /s /c \"@\"{pl}\" a!OS!b c^^!d ^\"e!f^\"\""));
-
-        println!("##### cmd: batch file context");
-        let bat = base.join("t.bat");
+        println!("##### cmd: @ in compound commands and blocks");
+        cmd("after &&", &format!("/d /s /c \"cd /d C:\\ && @\"{pl}\" ^(x^) a^&b\""));
+        cmd("in block", &format!("/d /s /c \"if 1==1 (@\"{pl}\" ^(x^) a^&b)\""));
+        let bat = base.join("block.bat");
         std::fs::write(
             &bat,
-            format!(
-                "@\"{sp}\" ^\"x y^\" a^&b ^^z ^\"q\\^\"r^\" ^(p^)\r\n@\"{pl}\" ;c =d\r\n"
-            ),
+            format!("@echo off\r\nif 1==1 (\r\n  @\"{pl}\" ^(x^) a^&b ^\"c ^) d^\"\r\n)\r\n"),
         )
         .unwrap();
-        cmd("batch file", &format!("/d /c \"{}\"", p(&bat)));
-        let bat2 = base.join("ctrlz.bat");
-        std::fs::write(&bat2, format!("@\"{pl}\" ^\"a\u{1a}b^\" c\r\n")).unwrap();
-        cmd("batch file with ctrl-z", &format!("/d /c \"{}\"", p(&bat2)));
-        cmd("ctrl-z in /c", &format!("/d /s /c \"@\"{pl}\" ^\"a\u{1a}b^\" c\""));
+        cmd("block in batch", &format!("/d /c \"{}\"", p(&bat)));
 
-        println!("##### PowerShell");
-        let e = sq(&pl);
-        ps_both("whitespace + trailing backslash", &format!("& {e} 'a b\\' 'c\\'"));
-        ps_both("empty arg", &format!("& {e} '' x"));
-        ps_both("embedded quote", &format!("& {e} 'a\"b' 'c \"d e\" f'"));
-        ps_both("specials", &format!("& {e} '--%' '--' '-x.y' '-x:y z' '@x' '$x' '`x' 'a,b' 'a;b' '#c'"));
-        ps_both("unicode quotes", &format!("& {e} {}", sq("a\u{2019}b\u{2018}c\u{201a}d\u{201b}e'f")));
-        ps_both("nbsp and ideographic space + trailing backslash", &format!("& {e} 'a\u{a0}b\\' 'c\u{3000}d\\'"));
-        ps_both("tab and newline", &format!("& {e} 'a\tb' 'c\nd'"));
-        ps_both("special program path", &format!("& {} x", sq(&sp)));
-        ps_both("bracket program path", &format!("& {} x", sq(&p(&bracket))));
-        ps_both("percent program path", &format!("& {} x", sq(&pc)));
-        ps_both("quote program path", &format!("& {} x", sq(&p(&quotes))));
-        ps_both("spaced program", &format!("& {} 'a b' c", sq(&spc)));
-        for shell in ["powershell.exe", "pwsh.exe"] {
-            ps_command(shell, "plain -Command", &format!("& {e} 'a b' '$x' 'c'"), None);
-            ps_command(shell, "exit code bare", &format!("& {e} x"), Some("3"));
-            ps_command(shell, "exit code + exit", &format!("& {e} x; exit $LASTEXITCODE"), Some("3"));
-        }
+        println!("##### PowerShell: values the native binder treats specially");
+        ps_both("-x:y z alone", &format!("& {e} '-x:y z' '-a:' 'b'"));
+        ps_both("--% last", &format!("& {e} 'a b' '--%'"));
+        ps_both("--% then spaced", &format!("& {e} '--%' 'a b' 'c%OS%d'"));
+        ps_both("near misses", &format!("& {e} '--%x' '-%' '---%' ' --%' '--% ' '—%'"));
+        ps_both("dash variants", &format!("& {e} '\u{2013}\u{2013}%' '\u{2014}%' '\u{2015}\u{2015}%'"));
+        ps_both("array-ish", &format!("& {e} 'a','b' 'c'"));
     }
 }
