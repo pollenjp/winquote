@@ -167,11 +167,24 @@ pub mod ps {
         matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}')
     }
 
-    /// Reads `& <string>( <string>)*`, where each string is a single-quoted
+    /// The start of the program when it picks a spelling by version.
+    pub const BY_VERSION: &str = "$(if ($PSVersionTable.PSVersion.Major -lt 6) {";
+    /// Between the two spellings.
+    pub const ELSE_LITERAL: &str =
+        "} else {Microsoft.PowerShell.Management\\Get-Item -LiteralPath ";
+
+    /// Reads `& <program>( <string>)*`, where each string is a single-quoted
     /// literal or a subexpression `$(…)` concatenating literals and
     /// `[char]0xXXXX` that starts with a literal, as PowerShell evaluates them.
     /// In a literal, a quote character followed by another quote character
     /// stands for the second one; a lone one ends the literal.
+    ///
+    /// The program is a string or [`BY_VERSION`] `<string>` [`ELSE_LITERAL`]
+    /// `<string>})`. Windows PowerShell 5.1 reads the program string as a
+    /// wildcard pattern, so it must be a pattern that only the named path
+    /// matches: every wildcard character escaped. PowerShell 7 reads the
+    /// string after `-LiteralPath` as it is. Both readings must name the same
+    /// path, which is returned.
     ///
     /// Also checks that the code is printable ASCII, so that no code page can
     /// read it differently.
@@ -182,17 +195,68 @@ pub mod ps {
         let rest = code.strip_prefix("& ").ok_or("no call operator")?;
         let chars: Vec<char> = rest.chars().collect();
         let mut i = 0;
+        let program = program(&chars, &mut i)?;
         let mut items = Vec::new();
         loop {
-            items.push(string(&chars, &mut i)?);
             match chars.get(i) {
                 None => break,
                 Some(' ') => i += 1,
                 Some(c) => return Err(format!("expected a space at char {i}, found {c:?}")),
             }
+            items.push(string(&chars, &mut i)?);
         }
-        let program = items.remove(0);
         Ok((program, items))
+    }
+
+    fn expect(chars: &[char], i: &mut usize, text: &str) -> Result<(), String> {
+        let want: Vec<char> = text.chars().collect();
+        if !chars[*i..].starts_with(&want) {
+            return Err(format!("expected {text:?} at char {i}"));
+        }
+        *i += want.len();
+        Ok(())
+    }
+
+    fn program(chars: &[char], i: &mut usize) -> Result<String, String> {
+        let by_version: Vec<char> = BY_VERSION.chars().collect();
+        if !chars[*i..].starts_with(&by_version) {
+            let path = string(chars, i)?;
+            unescape_pattern(&path)
+                .ok()
+                .filter(|read| *read == path)
+                .ok_or_else(|| format!("5.1 reads {path:?} as a wildcard pattern"))?;
+            return Ok(path);
+        }
+        *i += by_version.len();
+        let pattern = string(chars, i)?;
+        expect(chars, i, ELSE_LITERAL)?;
+        let literal = string(chars, i)?;
+        expect(chars, i, "})")?;
+        let read51 = unescape_pattern(&pattern)?;
+        if read51 != literal {
+            return Err(format!(
+                "5.1 starts {read51:?}, PowerShell 7 starts {literal:?}"
+            ));
+        }
+        Ok(literal)
+    }
+
+    /// The one path a wildcard pattern matches, if it matches only one:
+    /// a backtick makes the next character literal, and `*`, `?`, `[` and `]`
+    /// must all be escaped.
+    pub fn unescape_pattern(pattern: &str) -> Result<String, String> {
+        let mut out = String::new();
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '`' => out.push(chars.next().ok_or("a backtick at the end")?),
+                '*' | '?' | '[' | ']' => {
+                    return Err(format!("unescaped {c:?} in the pattern {pattern:?}"));
+                }
+                _ => out.push(c),
+            }
+        }
+        Ok(out)
     }
 
     fn string(chars: &[char], i: &mut usize) -> Result<String, String> {

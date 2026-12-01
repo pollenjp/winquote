@@ -175,8 +175,8 @@ fn powershell_from_scripts() {
         let results = seen
             .iter()
             .zip(&cases)
-            .map(|(seen, (_, args))| match seen {
-                Some(seen) => seen.check(None, args),
+            .map(|(seen, (program, args))| match seen {
+                Some(seen) => seen.check(Some(program), args),
                 None => Err("did not run".to_owned()),
             })
             .collect();
@@ -213,9 +213,90 @@ fn powershell_with_command() {
         .collect();
     let results = win::parallel(&jobs, |(shell, (program, args))| {
         let code = winquote::powershell::join(program, args).map_err(|e| e.to_string())?;
-        win::run_ps_command(shell, &code)?.check(None, args)
+        win::run_ps_command(shell, &code)?.check(Some(program), args)
     });
     assert_no_failures("powershell -Command", failures(&jobs, results));
+}
+
+const SHELLS: [&str; 2] = ["powershell.exe", "pwsh.exe"];
+
+/// Copies `argv-echo` to `dir\rel` and returns the path.
+fn put(dir: &Path, rel: &str) -> String {
+    let target = dir.join(rel);
+    std::fs::create_dir_all(target.parent().expect("parent")).expect("create directory");
+    std::fs::copy(ECHO, &target).expect("copy argv-echo");
+    target.to_str().expect("UTF-8 path").to_owned()
+}
+
+/// PowerShell reads the program after `&` as a wildcard pattern: Windows
+/// PowerShell 5.1 always (and then starts whatever file matches), PowerShell 7
+/// when no file has the literal path. The crate's code must start exactly the
+/// named file, and nothing when that file is missing.
+#[test]
+fn powershell_starts_only_the_named_program() {
+    let dir = scratch("decoys");
+    let real = put(&dir, r"q[1]\argv-echo.exe");
+    // `q[1]` read as a pattern matches `q1`.
+    put(&dir, r"q1\argv-echo.exe");
+    // The escaped spelling of `q[1]`, as a literal path.
+    put(&dir, r"q`[1`]\argv-echo.exe");
+    // Missing; `[ab]c` read as a pattern matches `ac`.
+    let missing = dir.join(r"[ab]c\argv-echo.exe");
+    let missing = missing.to_str().expect("UTF-8 path");
+    put(&dir, r"ac\argv-echo.exe");
+
+    let args = strings(["a[b]", "[x", "y]", "*", "q?", "`"]);
+    let mut all = Vec::new();
+    for shell in SHELLS {
+        let code = winquote::powershell::join(&real, &args).expect("accepted");
+        if let Err(why) =
+            win::run_ps_command(shell, &code).and_then(|s| s.check(Some(&real), &args))
+        {
+            all.push(format!("{shell}: {why}"));
+        }
+        let code = winquote::powershell::join(missing, &args).expect("accepted");
+        let output = win::ps_command_output(shell, &code, &[]).expect("runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if output.status.success() || !stdout.is_empty() {
+            all.push(format!(
+                "{shell}: a missing program ran something: status {:?}, stdout {stdout:?}",
+                output.status.code()
+            ));
+        }
+    }
+    assert_no_failures("powershell decoys", all);
+}
+
+/// The suffix the docs recommend for `-Command`.
+const EXIT_SUFFIX: &str = "; if ($?) { exit 0 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1";
+
+/// With the recommended suffix, PowerShell exits with the program's exit code,
+/// and with 1 when the program did not start.
+#[test]
+fn powershell_exit_code_with_the_recommended_suffix() {
+    let p = programs();
+    let missing = format!("{}-missing.exe", p.plain.trim_end_matches(".exe"));
+    let mut all = Vec::new();
+    for shell in SHELLS {
+        for (program, exit, want) in [
+            (&p.plain, "0", 0),
+            (&p.plain, "3", 3),
+            (&p.wildcard, "4", 4),
+            (&missing, "0", 1),
+        ] {
+            let code = winquote::powershell::join(program, ["x"]).expect("accepted");
+            let code = format!("{code}{EXIT_SUFFIX}");
+            let output =
+                win::ps_command_output(shell, &code, &[("ARGV_ECHO_EXIT", exit)]).expect("runs");
+            if output.status.code() != Some(want) {
+                all.push(format!(
+                    "{shell} {program} exiting with {exit}: status {:?}, want {want}",
+                    output.status.code()
+                ));
+            }
+        }
+    }
+    assert_no_failures("powershell exit codes", all);
 }
 
 fn strings<const N: usize>(items: [&str; N]) -> Vec<String> {
@@ -268,6 +349,35 @@ fn harness_detects_known_breakage() {
             seen.check(None, &strings(["--%", "a b"])).is_err(),
             "{shell}"
         );
+    }
+
+    // Windows PowerShell 5.1 reads the program of `&` as a wildcard pattern:
+    // the plain literal of 0.1.0 fails on a pattern it cannot parse, and starts
+    // another file that matches. PowerShell 7 reads the literal path.
+    let plain_literal = |program: &str| format!("& '{}' 'z'", program.replace('\'', "''"));
+    let wildcard_ascii = put(&scratch("old-form"), r"a[]b x[y\argv-echo.exe");
+    let outcome = win::run_ps_command("powershell.exe", &plain_literal(&wildcard_ascii));
+    assert!(outcome.is_err(), "{outcome:?}");
+    let dir = scratch("old-form-decoy");
+    let real = put(&dir, r"q[1]\argv-echo.exe");
+    put(&dir, r"q1\argv-echo.exe");
+    let seen = win::run_ps_command("powershell.exe", &plain_literal(&real)).expect("runs");
+    assert!(
+        seen.check(Some(&real), &strings(["z"])).is_err(),
+        "{seen:?}"
+    );
+    let seen = win::run_ps_command("pwsh.exe", &plain_literal(&real)).expect("runs");
+    assert_eq!(seen.check(Some(&real), &strings(["z"])), Ok(()));
+
+    // `; exit $LASTEXITCODE`, recommended by 0.1.0, exits with 0 when the
+    // program did not start.
+    for shell in SHELLS {
+        let code = format!(
+            "& '{}-missing.exe' 'z'; exit $LASTEXITCODE",
+            p.plain.trim_end_matches(".exe")
+        );
+        let output = win::ps_command_output(shell, &code, &[]).expect("runs");
+        assert_eq!(output.status.code(), Some(0), "{shell}");
     }
 
     // Windows PowerShell 5.1 reads a script without a byte order mark in the
