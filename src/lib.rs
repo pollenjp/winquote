@@ -61,3 +61,8 @@ pub mod powershell;
 mod program;
 
 pub use error::{Error, ErrorKind, Position};
+
+/// Runs the examples in the README as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
