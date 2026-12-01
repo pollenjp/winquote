@@ -12,10 +12,12 @@
 //!
 //! `std` is Rust's own parser, `shell32` is `CommandLineToArgvW`, `ucrt` is the
 //! Universal CRT's `parse_command_line` (what a C program's `wmain` receives).
-//! Every list starts with argv[0].
+//! Every list starts with argv\[0\].
 //!
-//! If the environment variable `ARGV_ECHO_EXIT` holds a number, the process
-//! exits with that code after printing.
+//! If the environment variable `ARGV_ECHO_TAG` is set, a line `tag <hex>` with
+//! its value comes first, so that a test can match reports to cases. If
+//! `ARGV_ECHO_EXIT` holds a number, the process exits with that code after
+//! printing.
 
 use std::io::Write;
 
@@ -125,6 +127,10 @@ fn main() {
         .collect();
 
     let mut out = String::new();
+    if let Some(tag) = std::env::var_os("ARGV_ECHO_TAG") {
+        let units: Vec<u16> = tag.to_string_lossy().encode_utf16().collect();
+        out.push_str(&format!("tag {}\n", hex(&units)));
+    }
     #[cfg(windows)]
     {
         out.push_str(&format!("cmdline {}\n", hex(&win::command_line())));

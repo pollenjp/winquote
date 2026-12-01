@@ -24,7 +24,7 @@
 //!   quoted name is looked up only as an external program, never as a cmd.exe
 //!   built-in such as `echo`.
 //! - Each argument is first quoted for the C runtime (as
-//!   [`msvcrt::quote`](crate::msvcrt::quote) does), then every
+//!   [`msvcrt::quote`] does), then every
 //!   `^ & | < > ( ) "` in it gets a `^` in front. Because `"` is escaped too,
 //!   cmd.exe never sees a quoted section in the arguments, so every special
 //!   character is escaped by its `^`. cmd.exe removes the carets and hands the
@@ -46,7 +46,7 @@
 //!
 //! The program also may not be empty, contain `"` or name a batch file. If you
 //! need `%` or `!`, use the [`powershell`](crate::powershell) or
-//! [`msvcrt`](crate::msvcrt) module instead, or a short (8.3) path for the
+//! [`msvcrt`] module instead, or a short (8.3) path for the
 //! program.
 //!
 //! ```
