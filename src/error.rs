@@ -39,6 +39,11 @@ pub enum ErrorKind {
     /// command, a carriage return is dropped, and Ctrl-Z ends a line in a batch
     /// file.
     ControlCharacter,
+    /// cmd.exe: the line (or token) would be longer than 8,189 bytes. cmd.exe
+    /// takes at most 8,191 characters per command line, refuses longer `/c`
+    /// lines, and may split a longer line in a batch file and run the rest as a
+    /// command.
+    TooLong,
     /// PowerShell: an empty argument. Windows PowerShell 5.1 drops it.
     EmptyArgument,
     /// PowerShell: `"` in an argument. Windows PowerShell 5.1 passes it to the
@@ -77,6 +82,9 @@ impl fmt::Display for ErrorKind {
             }
             ErrorKind::ControlCharacter => {
                 "cmd.exe ends or changes a command at control characters"
+            }
+            ErrorKind::TooLong => {
+                "the line would be longer than cmd.exe accepts (8,191 characters)"
             }
             ErrorKind::EmptyArgument => "Windows PowerShell 5.1 drops empty arguments to programs",
             ErrorKind::QuoteInArgument => {

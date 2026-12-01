@@ -1,9 +1,11 @@
 //! Command lines read by a program's C runtime.
 //!
 //! Use this module when the string becomes a program's command line directly,
-//! with nothing in between: `lpCommandLine` of `CreateProcessW`,
+//! with nothing in between. [`join`] gives a whole command line, for
+//! `lpCommandLine` of `CreateProcessW` or a tool that passes the string to
+//! `CreateProcess` unchanged. [`quote`] gives one argument, for example for
 //! [`CommandExt::raw_arg`](https://doc.rust-lang.org/std/os/windows/process/trait.CommandExt.html#tymethod.raw_arg),
-//! or a tool that passes the string to `CreateProcess` unchanged.
+//! where Rust writes the program name itself.
 //!
 //! The program's C runtime splits the command line into `argv`. The output
 //! follows the rules of the Microsoft C runtime since 2008 and of the Universal

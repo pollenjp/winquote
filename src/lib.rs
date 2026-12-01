@@ -11,8 +11,8 @@
 //!
 //! | The string is read by | Use | Output for `tool.exe` with `a b` and `x&y` |
 //! | --- | --- | --- |
-//! | the program itself (`CreateProcessW`, `raw_arg`) | [`msvcrt`] | `"tool.exe" "a b" x&y` |
-//! | cmd.exe (`cmd /c`, a batch file, `system()`) | [`cmd`] | `@"tool.exe" ^"a b^" x^&y` |
+//! | the program itself (`CreateProcessW`; `quote` for `raw_arg`) | [`msvcrt`] | `"tool.exe" "a b" x&y` |
+//! | cmd.exe (`cmd /c`, `_wsystem()`, a batch file) | [`cmd`] | `@"tool.exe" ^"a b^" x^&y` |
 //! | PowerShell (`-Command`, a script) | [`powershell`] | `& 'tool.exe' 'a b' 'x&y'` |
 //!
 //! Each module has the same two functions:

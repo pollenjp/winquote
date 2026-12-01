@@ -14,11 +14,14 @@
 //! - Every string is a single-quoted literal, in which PowerShell expands
 //!   nothing (`$`, `` ` `` and `%` are plain characters); `'` is doubled.
 //! - The output contains only printable ASCII. A string with any other
-//!   character (non-ASCII, tab, line feed) becomes a concatenation such as
-//!   `('caf'+[char]0x00E9)`. Windows PowerShell 5.1 reads a script file without
+//!   character (non-ASCII, tab, line feed) becomes a subexpression such as
+//!   `$('caf'+[char]0x00E9)`. Windows PowerShell 5.1 reads a script file without
 //!   a byte order mark in the ANSI code page, where the UTF-8 bytes of a
 //!   character like `Ñ` include `‘`, which PowerShell treats as a single quote;
 //!   plain ASCII reads the same in every code page.
+//! - Each token from [`quote`] is meant to be one whole argument. To pass
+//!   `--name=value`, quote the whole `--name=value` rather than gluing
+//!   `--name=` to a quoted value.
 //!
 //! # Refused arguments
 //!
@@ -81,7 +84,7 @@ use crate::program;
 ///
 /// assert_eq!(powershell::quote("plain")?, "'plain'");
 /// assert_eq!(powershell::quote("it's $HOME")?, "'it''s $HOME'");
-/// assert_eq!(powershell::quote("café")?, "('caf'+[char]0x00E9)");
+/// assert_eq!(powershell::quote("café")?, "$('caf'+[char]0x00E9)");
 /// assert_eq!(powershell::quote("").unwrap_err().kind(), winquote::ErrorKind::EmptyArgument);
 /// # Ok::<(), winquote::Error>(())
 /// ```
@@ -169,16 +172,17 @@ fn is_plain(c: char) -> bool {
 }
 
 /// Appends `s` as a PowerShell expression made only of printable ASCII: a
-/// single-quoted literal, or a parenthesized concatenation of literals and
+/// single-quoted literal, or a subexpression `$(…)` concatenating literals and
 /// `[char]0xXXXX` (one per UTF-16 code unit). The concatenation always starts
 /// with a literal, so that `+` joins strings (`[char] + [char]` would add
-/// numbers).
+/// numbers). `$(…)` rather than `(…)`: text glued in front of a subexpression
+/// stays one argument (`--x=$(…)`), while `--x=(…)` would be two.
 fn push_string(out: &mut String, s: &str) {
     if s.chars().all(is_plain) {
         push_literal(out, s);
         return;
     }
-    out.push('(');
+    out.push_str("$(");
     let mut run_start = 0;
     let mut started = false;
     for (index, c) in s.char_indices() {
@@ -250,17 +254,20 @@ mod tests {
 
     #[test]
     fn other_characters_become_char_casts() {
-        assert_eq!(q("café"), "('caf'+[char]0x00E9)");
-        assert_eq!(q("é"), "(''+[char]0x00E9)");
-        assert_eq!(q("éa"), "(''+[char]0x00E9+'a')");
-        assert_eq!(q("a\nb"), "('a'+[char]0x000A+'b')");
-        assert_eq!(q("\t"), "(''+[char]0x0009)");
-        assert_eq!(q("a\u{7f}"), "('a'+[char]0x007F)");
-        assert_eq!(q("日本"), "(''+[char]0x65E5+[char]0x672C)");
-        assert_eq!(q("\u{1f600}"), "(''+[char]0xD83D+[char]0xDE00)");
-        assert_eq!(q("a\u{2019}'b"), "('a'+[char]0x2019+'''b')");
+        assert_eq!(q("café"), "$('caf'+[char]0x00E9)");
+        assert_eq!(q("é"), "$(''+[char]0x00E9)");
+        assert_eq!(q("éa"), "$(''+[char]0x00E9+'a')");
+        assert_eq!(q("a\nb"), "$('a'+[char]0x000A+'b')");
+        assert_eq!(q("\t"), "$(''+[char]0x0009)");
+        assert_eq!(q("a\u{7f}"), "$('a'+[char]0x007F)");
+        assert_eq!(q("日本"), "$(''+[char]0x65E5+[char]0x672C)");
+        assert_eq!(q("\u{1f600}"), "$(''+[char]0xD83D+[char]0xDE00)");
+        assert_eq!(q("a\u{2019}'b"), "$('a'+[char]0x2019+'''b')");
         for c in ['\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'] {
-            assert_eq!(q(&format!("{c}")), format!("(''+[char]0x{:04X})", c as u32));
+            assert_eq!(
+                q(&format!("{c}")),
+                format!("$(''+[char]0x{:04X})", c as u32)
+            );
         }
     }
 
@@ -280,7 +287,7 @@ mod tests {
         let code = join("C:\\Users\\\u{5c71}\u{7530}\\x.exe", ["\u{1f600}"]).unwrap();
         assert_eq!(
             code,
-            r"& ('C:\Users\'+[char]0x5C71+[char]0x7530+'\x.exe') (''+[char]0xD83D+[char]0xDE00)"
+            r"& $('C:\Users\'+[char]0x5C71+[char]0x7530+'\x.exe') $(''+[char]0xD83D+[char]0xDE00)"
         );
     }
 

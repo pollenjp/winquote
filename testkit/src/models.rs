@@ -168,7 +168,7 @@ pub mod ps {
     }
 
     /// Reads `& <string>( <string>)*`, where each string is a single-quoted
-    /// literal or a parenthesized concatenation of literals and
+    /// literal or a subexpression `$(…)` concatenating literals and
     /// `[char]0xXXXX` that starts with a literal, as PowerShell evaluates them.
     /// In a literal, a quote character followed by another quote character
     /// stands for the second one; a lone one ends the literal.
@@ -196,10 +196,10 @@ pub mod ps {
     }
 
     fn string(chars: &[char], i: &mut usize) -> Result<String, String> {
-        if chars.get(*i) != Some(&'(') {
+        if !chars[*i..].starts_with(&['$', '(']) {
             return literal(chars, i);
         }
-        *i += 1;
+        *i += 2;
         if !chars.get(*i).copied().is_some_and(is_single_quote) {
             return Err("a concatenation must start with a literal".to_owned());
         }

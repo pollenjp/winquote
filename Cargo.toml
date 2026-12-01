@@ -11,7 +11,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/pollenjp/winquote"
 readme = "README.md"
 keywords = ["windows", "quote", "escape", "cmd", "powershell"]
-categories = ["command-line-interface", "encoding", "os::windows-apis"]
+categories = ["command-line-interface", "encoding"]
 include = ["/src", "/Cargo.toml", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE", "/CHANGELOG.md"]
 
 [dependencies]

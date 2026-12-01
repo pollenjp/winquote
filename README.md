@@ -53,8 +53,8 @@ command injection.
 
 | The string is read by | Module | Output for `tool.exe` with `a b` and `x&y` |
 | --- | --- | --- |
-| the program itself: `CreateProcessW`, `CommandExt::raw_arg`, a tool that passes the string to `CreateProcess` unchanged | `msvcrt` | `"tool.exe" "a b" x&y` |
-| cmd.exe: `cmd.exe /c <string>`, `system()`, a line in a batch file | `cmd` | `@"tool.exe" ^"a b^" x^&y` |
+| the program itself: `lpCommandLine` of `CreateProcessW`, a tool that passes the string to `CreateProcess` unchanged (`quote` alone for `CommandExt::raw_arg`, where Rust writes the program) | `msvcrt` | `"tool.exe" "a b" x&y` |
+| cmd.exe: `cmd.exe /c <string>`, `_wsystem()`, a line in a batch file | `cmd` | `@"tool.exe" ^"a b^" x^&y` |
 | PowerShell: `powershell -Command <string>`, `pwsh -Command <string>`, a line in a script | `powershell` | `& 'tool.exe' 'a b' 'x&y'` |
 
 Each module has two functions: `join(program, args)` builds the whole command
@@ -95,9 +95,9 @@ looked up as an external program, never as a built-in like `echo`.
 | `!` | Expanded as `!name!` when delayed expansion is on (`/v:on` or the registry), which a string cannot know. |
 | control characters except tab | A line feed ends the command (in a batch file the rest runs as the next one), a carriage return is dropped, Ctrl-Z ends a batch line. |
 | NUL | Ends the command line. |
+| a line or token over 8,189 bytes | cmd.exe takes at most 8,191 characters per command line (two are kept for the quotes of `/s /c "<string>"`); it refuses longer `/c` lines and may split a longer batch line, running the rest as a command. |
 
-If you need `%` or `!`, use `powershell` or `msvcrt`, or a short (8.3) path for
-the program.
+If you need `%` or `!`, use `powershell` or `msvcrt`.
 
 Carets escape one reading, so cmd.exe must read the string exactly once. It
 reads a command twice in a parenthesized block on either side of a pipe
@@ -112,12 +112,13 @@ a byte misread in another code page can swallow a caret.
 which PowerShell expands nothing.
 
 The output is printable ASCII only. A string with any other character
-(non-ASCII, tab, line feed) becomes a concatenation such as
-`('caf'+[char]0x00E9)`. Windows PowerShell 5.1 reads a script file without a
+(non-ASCII, tab, line feed) becomes a subexpression such as
+`$('caf'+[char]0x00E9)`. Windows PowerShell 5.1 reads a script file without a
 byte order mark in the ANSI code page, and there the UTF-8 bytes of a character
 like `Ñ` include `‘`, which PowerShell treats as a single quote: a literal
 `'Ñ;calc;#'` would end early and run `calc`. ASCII reads the same in every code
-page.
+page. Use each token from `quote` as one whole argument: to pass
+`--name=value`, quote the whole `--name=value`.
 
 PowerShell then builds the program's command line from the values, and Windows
 PowerShell 5.1 (also PowerShell 7 with
@@ -174,8 +175,11 @@ fn main() -> Result<(), winquote::Error> {
 - **One reader per string.** Each module's output is for its own reader. Do not
   pass the output of `cmd` to PowerShell, or the reverse; build the string for
   the reader that reads it first.
-- **Length** is not checked: 32,767 UTF-16 code units for a command line, and
-  8,191 characters for cmd.exe.
+- **Length.** `cmd` refuses lines over 8,189 bytes. The others do not check:
+  a command line holds 32,767 UTF-16 code units, and the PowerShell form spends
+  about 15 characters on each non-ASCII character, so a `-Command` with a few
+  thousand such characters will not start (it fails, it does not run anything
+  else).
 
 ## How it is tested
 

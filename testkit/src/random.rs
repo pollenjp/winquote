@@ -151,8 +151,12 @@ impl Rng {
     pub fn program(&mut self, module: Module) -> String {
         let clean = self.chance(90);
         loop {
-            let program = if self.chance(70) {
+            let program = if self.chance(60) {
                 PROGRAMS[self.below(PROGRAMS.len())].to_owned()
+            } else if self.chance(50) {
+                static TRICKY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+                let tricky = TRICKY.get_or_init(crate::cases::tricky_programs);
+                tricky[self.below(tricky.len())].clone()
             } else {
                 format!(r"C:\{}\tool.exe", self.string(10))
             };

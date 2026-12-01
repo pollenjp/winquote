@@ -62,6 +62,15 @@ fn cases(module: Module, programs: &[String]) -> Vec<Case> {
     let length = if module == Module::Cmd { 2_000 } else { 5_000 };
     let long: String = pattern.chars().cycle().take(length).chain(['x']).collect();
     out.push((programs[0].clone(), vec![long, "after".to_owned()]));
+    if module == Module::Cmd {
+        // A line of 8,100 bytes: close to cmd.exe's limit, with room for the
+        // text the `&&` and block forms put around it.
+        let base = winquote::cmd::join(&programs[0], ["x"])
+            .expect("accepted")
+            .len()
+            - 1;
+        out.push((programs[0].clone(), vec!["a".repeat(8_100 - base)]));
+    }
 
     for seed in testkit::seeds() {
         let mut rng = Rng::new(seed ^ 0x77 ^ module as u64);
@@ -284,4 +293,45 @@ fn harness_detects_known_breakage() {
             win::run_ps_script("powershell.exe", &dir, "ansi-crate", "", &[code]).expect("runs");
         assert_eq!(seen[0].as_ref().map(|s| s.check(None, &args)), Some(Ok(())));
     }
+}
+
+/// The batch-file and cmd.exe checks against Windows' own path normalization:
+/// every program that `GetFullPathNameW` turns into a batch file or cmd.exe
+/// must be refused (refusing more is allowed).
+#[test]
+fn program_checks_cover_windows_path_normalization() {
+    let mut programs = testkit::cases::hard_programs();
+    programs.extend(testkit::cases::tricky_programs());
+    let mut failures = Vec::new();
+    let mut batch_like = 0;
+    for program in programs.iter().filter(|p| !p.contains('\0')) {
+        let Some(full) = win::full_path(program) else {
+            continue;
+        };
+        let name = full.rsplit(['\\', '/']).next().unwrap_or("");
+        let name = name.split(':').next().unwrap_or("").to_ascii_lowercase();
+        let batch = name.ends_with(".bat") || name.ends_with(".cmd");
+        let cmd = name == "cmd.exe" || name == "cmd";
+        if !(batch || cmd) {
+            continue;
+        }
+        batch_like += 1;
+        for module in oracle::MODULES {
+            if module.join(program, &["x".to_owned()]).is_ok() {
+                failures.push(format!(
+                    "{module:?} accepts {program:?}, which Windows reads as {full:?}"
+                ));
+            }
+        }
+    }
+    assert!(
+        batch_like > 100,
+        "only {batch_like} programs normalize to a batch file or cmd.exe"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }

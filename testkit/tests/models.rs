@@ -75,18 +75,18 @@ fn powershell_model_matches_observations() {
     );
 
     assert_eq!(
-        ps::invocation("& 'p' ('a'+[char]0x2019+'b') 'it''s' (''+[char]0xD83D+[char]0xDE00)"),
+        ps::invocation("& 'p' $('a'+[char]0x2019+'b') 'it''s' $(''+[char]0xD83D+[char]0xDE00)"),
         Ok(("p".to_owned(), v(&["a\u{2019}b", "it's", "\u{1f600}"])))
     );
     assert_eq!(
-        ps::invocation("& ('C:\\'+[char]0x65E5+'\\x.exe') 'a'"),
+        ps::invocation("& $('C:\\'+[char]0x65E5+'\\x.exe') 'a'"),
         Ok(("C:\\\u{65e5}\\x.exe".to_owned(), v(&["a"])))
     );
     assert!(ps::invocation("& 'p' 'a'b'").is_err());
     // Not printable ASCII: a code page could read it differently.
     assert!(ps::invocation("& 'p' 'a\u{2019}\u{2019}b'").is_err());
     // `[char] + [char]` adds numbers in PowerShell.
-    assert!(ps::invocation("& 'p' ([char]0x41+[char]0x42)").is_err());
+    assert!(ps::invocation("& 'p' $([char]0x41+[char]0x42)").is_err());
     assert!(ps::invocation("'p' 'a'").is_err());
 }
 
@@ -258,5 +258,24 @@ fn random_cases() {
         failures.is_empty(),
         "{} failures, first ones:\n{shown:#?}",
         failures.len()
+    );
+}
+
+#[test]
+fn tricky_programs() {
+    let mut failures = Vec::new();
+    for module in MODULES {
+        for program in testkit::cases::tricky_programs() {
+            let case = ["x".to_owned()];
+            if let Err(why) = check(module, &program, &case) {
+                failures.push(format!("{module:?} {program:?}: {why}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
     );
 }

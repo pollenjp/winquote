@@ -60,42 +60,63 @@ fn decode_hex(field: &str) -> String {
     String::from_utf16(&units).expect("valid UTF-16")
 }
 
-/// Parses the output of one or more runs of `argv-echo`.
-pub fn parse_output(text: &str) -> Vec<Seen> {
+/// Parses the output of one or more runs of `argv-echo`. Fails on any line
+/// that `argv-echo` did not write and on incomplete reports, so that output
+/// from anything else that ran (an injected command, an error message) is not
+/// overlooked.
+pub fn parse_output(text: &str) -> Result<Vec<Seen>, String> {
     let mut all = Vec::new();
-    let mut current: Option<Seen> = None;
+    // A report in progress and how many of its four lines have been seen.
+    let mut current: Option<(Seen, usize)> = None;
     for line in text.lines() {
-        let mut fields = line.split(' ');
-        let name = fields.next().unwrap_or("");
-        let values: Vec<String> = fields.map(decode_hex).collect();
-        match name {
-            "tag" => {
-                all.extend(current.take());
-                current = Some(Seen {
-                    tag: values.into_iter().next(),
-                    ..Seen::default()
-                });
+        let (name, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let hex_fields = !rest.is_empty()
+            && rest.split(' ').all(|f| {
+                f == "-" || (f.len() % 4 == 0 && f.bytes().all(|b| b.is_ascii_hexdigit()))
+            });
+        if !hex_fields {
+            return Err(format!("unexpected output line {line:?}"));
+        }
+        let values: Vec<String> = rest
+            .split(' ')
+            .filter(|f| !f.is_empty())
+            .map(decode_hex)
+            .collect();
+        let expected = current.as_ref().map_or(0, |(_, seen)| *seen);
+        match (name, expected) {
+            ("tag", 0) if current.is_none() => {
+                current = Some((
+                    Seen {
+                        tag: values.into_iter().next(),
+                        ..Seen::default()
+                    },
+                    0,
+                ));
             }
-            "cmdline" => {
-                // Without tags, a new report starts at each command line.
-                if current
-                    .as_ref()
-                    .is_some_and(|seen| !seen.cmdline.is_empty() || !seen.std.is_empty())
-                {
-                    all.extend(current.take());
+            ("cmdline", 0) => {
+                let (seen, count) = current.get_or_insert_with(|| (Seen::default(), 0));
+                seen.cmdline = values.join(" ");
+                *count = 1;
+            }
+            ("std", 1) | ("shell32", 2) | ("ucrt", 3) => {
+                let (seen, count) = current.as_mut().expect("report in progress");
+                match name {
+                    "std" => seen.std = values,
+                    "shell32" => seen.shell32 = values,
+                    _ => seen.ucrt = values,
                 }
-                current.get_or_insert_with(Seen::default).cmdline = values.join(" ");
+                *count += 1;
+                if *count == 4 {
+                    all.push(current.take().expect("report in progress").0);
+                }
             }
-            "std" => current.get_or_insert_with(Seen::default).std = values,
-            "shell32" => current.get_or_insert_with(Seen::default).shell32 = values,
-            "ucrt" => current.get_or_insert_with(Seen::default).ucrt = values,
-            _ => {}
+            _ => return Err(format!("unexpected output line {line:?}")),
         }
     }
-    if let Some(seen) = current {
-        all.push(seen);
+    if current.is_some() {
+        return Err("incomplete report at the end of the output".to_owned());
     }
-    all
+    Ok(all)
 }
 
 /// Copies of `argv-echo` in directories whose names matter to the readers.
@@ -146,16 +167,24 @@ pub fn programs(echo: &Path) -> &'static Programs {
     })
 }
 
-fn single(output: &Output, what: &str) -> Result<Seen, String> {
+/// Checks that a run succeeded, wrote nothing to stderr, and wrote only
+/// `argv-echo` reports to stdout.
+fn reports(output: &Output, what: &str) -> Result<Vec<Seen>, String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut all = parse_output(&stdout);
-    if all.len() != 1 || !output.status.success() {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() || !stderr.is_empty() {
         return Err(format!(
-            "{what}: {} reports, status {:?}, stderr {:?}",
-            all.len(),
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
+            "{what}: status {:?}, stderr {stderr:?}, stdout {stdout:?}",
+            output.status.code()
         ));
+    }
+    parse_output(&stdout).map_err(|why| format!("{what}: {why}"))
+}
+
+fn single(output: &Output, what: &str) -> Result<Seen, String> {
+    let mut all = reports(output, what)?;
+    if all.len() != 1 {
+        return Err(format!("{what}: {} reports instead of one", all.len()));
     }
     Ok(all.remove(0))
 }
@@ -198,16 +227,22 @@ pub enum CmdForm {
     DelayedExpansion,
     /// `cmd.exe /d /e:off /s /c "<S>"`
     NoExtensions,
+    /// `cmd.exe /d /s /c "ver>nul && <S>"`
+    AfterAnd,
+    /// `cmd.exe /d /s /c "if 1==1 (<S>)"`
+    InBlock,
 }
 
 /// All forms.
-pub const CMD_FORMS: [CmdForm; 6] = [
+pub const CMD_FORMS: [CmdForm; 8] = [
     CmdForm::SlashSQuoted,
     CmdForm::SlashCQuoted,
     CmdForm::SlashCBare,
     CmdForm::SlashSBare,
     CmdForm::DelayedExpansion,
     CmdForm::NoExtensions,
+    CmdForm::AfterAnd,
+    CmdForm::InBlock,
 ];
 
 /// Runs `line` with cmd.exe in `form`.
@@ -219,6 +254,8 @@ pub fn run_cmd(form: CmdForm, line: &str) -> Result<Seen, String> {
         CmdForm::SlashSBare => format!("/d /s /c {line}"),
         CmdForm::DelayedExpansion => format!("/d /v:on /s /c \"{line}\""),
         CmdForm::NoExtensions => format!("/d /e:off /s /c \"{line}\""),
+        CmdForm::AfterAnd => format!("/d /s /c \"ver>nul && {line}\""),
+        CmdForm::InBlock => format!("/d /s /c \"if 1==1 ({line})\""),
     };
     let output = Command::new("cmd.exe")
         .raw_arg(&raw)
@@ -228,22 +265,18 @@ pub fn run_cmd(form: CmdForm, line: &str) -> Result<Seen, String> {
 }
 
 fn by_tag(output: &Output, count: usize, what: &str) -> Result<Vec<Option<Seen>>, String> {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut slots = vec![None; count];
-    for seen in parse_output(&stdout) {
+    let mut slots: Vec<Option<Seen>> = vec![None; count];
+    for seen in reports(output, what)? {
         let index: usize = seen
             .tag
             .as_deref()
             .and_then(|t| t.parse().ok())
             .ok_or_else(|| format!("{what}: report without a tag"))?;
-        *slots.get_mut(index).ok_or("tag out of range")? = Some(seen);
-    }
-    if !output.status.success() || !output.stderr.is_empty() {
-        return Err(format!(
-            "{what}: status {:?}, stderr {:?}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        ));
+        let slot = slots.get_mut(index).ok_or("tag out of range")?;
+        if slot.is_some() {
+            return Err(format!("{what}: two reports for case {index}"));
+        }
+        *slot = Some(seen);
     }
     Ok(slots)
 }
@@ -301,6 +334,39 @@ pub fn run_ps_script(
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetACP() -> u32;
+    fn GetFullPathNameW(
+        name: *const u16,
+        size: u32,
+        buffer: *mut u16,
+        file_part: *mut *mut u16,
+    ) -> u32;
+}
+
+/// The path as Windows normalizes it before opening a file (`.` and `..`
+/// applied, trailing dots and spaces removed), from `GetFullPathNameW`.
+/// `None` if Windows rejects the path.
+pub fn full_path(path: &str) -> Option<String> {
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let mut buffer = vec![0u16; 1024];
+    loop {
+        // SAFETY: `wide` is NUL-terminated and `buffer` holds `buffer.len()`
+        // code units; the file part pointer may be null.
+        let len = unsafe {
+            GetFullPathNameW(
+                wide.as_ptr(),
+                buffer.len() as u32,
+                buffer.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buffer.len() {
+            return Some(String::from_utf16_lossy(&buffer[..len]));
+        }
+        buffer.resize(len + 1, 0);
+    }
 }
 
 /// The ANSI code page of this system (1252 on GitHub's runners).

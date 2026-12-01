@@ -164,3 +164,55 @@ pub fn hard_programs() -> Vec<String> {
     .map(str::to_owned)
     .collect()
 }
+
+/// Program paths built to probe the batch-file and cmd.exe checks: each of a
+/// few prefixes, names and suffixes (`.`/`..` segments, trailing dots and
+/// spaces, alternate data streams), combined.
+pub fn tricky_programs() -> Vec<String> {
+    const PREFIXES: [&str; 7] = [r"C:\t\", "C:", "", r"\\?\C:\t\", r".\", r"..\", "C:/t/"];
+    const NAMES: [&str; 10] = [
+        "run.bat",
+        "RUN.CMD",
+        "cmd.exe",
+        "cmd",
+        "CMD.EXE",
+        "x.exe",
+        "run.batch",
+        "cmd.exe.exe",
+        "bat",
+        ".bat",
+    ];
+    const SUFFIXES: [&str; 22] = [
+        "",
+        ".",
+        "..",
+        " ",
+        ". .",
+        "...",
+        r"\.",
+        r"\..",
+        r"\x\..",
+        r"\x\..\.",
+        r"\.\",
+        r"\. ",
+        r"\.. ",
+        r"\...",
+        "::$DATA",
+        ":s",
+        r".\",
+        r"\",
+        "/.",
+        "/x/..",
+        r"\x.exe\..",
+        r"\x.exe",
+    ];
+    let mut out = Vec::with_capacity(PREFIXES.len() * NAMES.len() * SUFFIXES.len());
+    for prefix in PREFIXES {
+        for name in NAMES {
+            for suffix in SUFFIXES {
+                out.push(format!("{prefix}{name}{suffix}"));
+            }
+        }
+    }
+    out
+}
