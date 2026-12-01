@@ -70,8 +70,9 @@ The program's C runtime splits the command line into `argv`. The output
 follows the rules of the Microsoft C runtime since 2008 and the Universal C
 runtime, and avoids `""` inside quotes, the one spot where older runtimes,
 `CommandLineToArgvW` and Rust's own parser differ, so all of them read it the
-same way. Arguments with whitespace, `"`, `*` or `?` are quoted (`*` and `?` so
-that programs which expand wildcards leave them alone).
+same way. Arguments with whitespace, `"`, `*` or `?` are quoted (quoting `*`
+and `?` is harmless, and stops wildcard expansion in runtimes that skip quoted
+arguments).
 
 Refused: NUL anywhere.
 
@@ -98,15 +99,31 @@ looked up as an external program, never as a built-in like `echo`.
 If you need `%` or `!`, use `powershell` or `msvcrt`, or a short (8.3) path for
 the program.
 
+Carets escape one reading, so cmd.exe must read the string exactly once. It
+reads a command twice in a parenthesized block on either side of a pipe
+(`(<string>) | more`), in `for /f ... in ('<string>')`, and when the string is
+the argument of another `cmd /c`; those are outside the guarantee. Save a batch
+file in the code page cmd.exe reads it with (or as UTF-8 after `chcp 65001`):
+a byte misread in another code page can swallow a caret.
+
 ### `powershell`
 
 `& '<program>' '<arg>' ...`: the call operator and single-quoted literals, in
-which PowerShell expands nothing. The five characters PowerShell reads as a
-single quote (`'`, U+2018 to U+201B) are doubled. PowerShell then builds the
-program's command line from the values, and Windows PowerShell 5.1 (also
-PowerShell 7 with `$PSNativeCommandArgumentPassing = 'Legacy'`) does that
-differently from PowerShell 7.3+. Only arguments that every version passes the
-same way are accepted.
+which PowerShell expands nothing.
+
+The output is printable ASCII only. A string with any other character
+(non-ASCII, tab, line feed) becomes a concatenation such as
+`('caf'+[char]0x00E9)`. Windows PowerShell 5.1 reads a script file without a
+byte order mark in the ANSI code page, and there the UTF-8 bytes of a character
+like `Ñ` include `‘`, which PowerShell treats as a single quote: a literal
+`'Ñ;calc;#'` would end early and run `calc`. ASCII reads the same in every code
+page.
+
+PowerShell then builds the program's command line from the values, and Windows
+PowerShell 5.1 (also PowerShell 7 with
+`$PSNativeCommandArgumentPassing = 'Legacy'`) does that differently from
+PowerShell 7.3+. Only arguments that every version passes the same way are
+accepted.
 
 | Refused | Why |
 | --- | --- |
@@ -137,15 +154,23 @@ fn main() -> Result<(), winquote::Error> {
   rules**, as nearly every Windows program does (C and C++ with the Microsoft
   or Universal C runtime, Rust, Go, .NET, Python). Programs with their own
   parser are outside the guarantee.
-- **Batch files** (`.bat`, `.cmd`) are refused in every module, also with
-  trailing dots or spaces and alternate data streams; cmd.exe reads their
-  arguments with other rules. `std::process::Command` handles batch files. A
-  name without an extension can still resolve to a batch file through
-  `PATHEXT`, and to an alias or a function in PowerShell: pass the program as a
-  full path with its extension.
-- **ANSI programs in a legacy code page** see the command line after Windows'
-  best-fit conversion, which can turn `＂` (U+FF02) into `"` or, in code page
-  932, `¥` into `\`, and so move argument boundaries.
+- **cmd.exe and batch files** (`.bat`, `.cmd`) are refused as the program in
+  every module, also with trailing dots or spaces, alternate data streams, and
+  `.` or `..` segments: cmd.exe reads their arguments with other rules (after
+  `/c`, `&` in an argument starts a second command). `std::process::Command`
+  handles batch files, and the `cmd` module builds lines for cmd.exe. A name
+  without an extension can still resolve to a batch file through `PATHEXT`, a
+  renamed copy of cmd.exe cannot be recognized, and in PowerShell a bare name
+  can resolve to an alias or a function: pass the program as a full path with
+  its extension.
+- **Wildcards.** Programs linked with the Universal C runtime's `setargv.obj`
+  expand `*` and `?` even in quoted arguments; no quoting can prevent that.
+- **Code pages.** The output is Unicode text. Converting it to an ANSI code page
+  with best-fit mapping (for example for `CreateProcessA`), or a program that
+  reads its command line through the ANSI APIs in a legacy code page, can turn
+  `＂` (U+FF02) into `"`, `＆` into `&` or, in code page 932, `¥` into `\`, and
+  so move argument boundaries. PowerShell output is ASCII and immune to this on
+  the PowerShell side.
 - **One reader per string.** Each module's output is for its own reader. Do not
   pass the output of `cmd` to PowerShell, or the reverse; build the string for
   the reader that reads it first.
@@ -163,12 +188,17 @@ fn main() -> Result<(), winquote::Error> {
 - The real readers on GitHub's Windows runners (Windows Server 2022 and 2025):
   `CreateProcessW`; cmd.exe in six ways (`/s /c "…"`, `/c "…"`, `/c …`,
   `/s /c …`, `/v:on`, `/e:off`) and from a batch file; Windows PowerShell 5.1
-  and PowerShell 7 from a script and from `-Command`, PowerShell 7 also under
-  each `$PSNativeCommandArgumentPassing` value. A small program prints the argv
-  it received as parsed by Rust's `std`, `CommandLineToArgvW` and the Universal
-  C runtime, and every case must match exactly. The programs live in
-  directories named with `` & ( ) ^ $ @ ' ` ; , = + # { } [ ] ~ ``, the Unicode
-  quotes and, where allowed, `%` and `!`.
+  and PowerShell 7 from a script without a byte order mark and from
+  `-Command`, PowerShell 7 also under each `$PSNativeCommandArgumentPassing`
+  value. A small program prints the argv it received as parsed by Rust's `std`,
+  `CommandLineToArgvW` and the Universal C runtime, and every case must match
+  exactly. The programs live in directories named with
+  `` & ( ) ^ $ @ ' ` ; , = + # { } [ ] ~ ``, non-ASCII and the Unicode quotes
+  and, where allowed, `%` and `!`.
+- The same harness must fail on strings known to be read wrongly (the unescaped
+  form that started this crate, what Windows PowerShell 5.1 mangles, `--%`, a
+  non-ASCII literal in a script without a byte order mark), so that a passing
+  run means something.
 
 ## Minimum supported Rust version
 

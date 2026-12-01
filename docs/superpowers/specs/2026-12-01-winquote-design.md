@@ -115,8 +115,9 @@ where
   Windows command lines are NUL-terminated, so everything after it would be
   dropped silently.
 - Every module refuses these programs: empty; containing `"` (argv[0] has no
-  escape, and Windows file names cannot contain `"`); naming a batch file
-  (5.6).
+  escape, and Windows file names cannot contain `"`); cmd.exe itself, which
+  does not read its command line with the C runtime rules (after `/c`, `&` in
+  an argument starts a second command); naming a batch file (5.6).
 - The program is always quoted, as .NET and Rust's `std` do for argv[0]. This
   also stops `CreateProcess` from guessing where an unquoted path with spaces
   ends.
@@ -134,6 +135,12 @@ Assumptions that are documented but cannot be checked by a string library:
 - PowerShell: the program resolves to a native executable. A bare name can
   resolve to an alias or function (Windows PowerShell 5.1 has a `curl` alias);
   a full path avoids that.
+- The string reaches its reader as the Unicode text it is. A conversion to an
+  ANSI code page with best-fit mapping, or a file read in a code page other
+  than the one it was written in, can turn bytes or characters into quotes and
+  operators. The `powershell` output is printable ASCII and so immune on the
+  PowerShell side (5.4); cmd.exe has no escape for non-ASCII characters, so for
+  `cmd` this stays a documented condition (5.3).
 
 ### 5.2 `msvcrt`
 
@@ -146,9 +153,10 @@ example `lpCommandLine` of `CreateProcessW`).
 
 - Bare if the argument is non-empty and contains no whitespace (Unicode
   `White_Space`, a superset of the space and tab the C runtime splits on), no
-  `"`, and no `*` or `?`. Quoting `*` and `?` keeps wildcard expansion off in
-  programs linked with `setargv.obj` and in MinGW programs that glob; it is
-  harmless elsewhere.
+  `"`, and no `*` or `?`. Quoting `*` and `?` is harmless and stops wildcard
+  expansion in runtimes that skip quoted arguments (`msvcrt.dll`, used by MinGW
+  programs). The Universal CRT's `setargv.obj` expands quoted arguments too, so
+  wildcard expansion in the program is outside the contract.
 - Otherwise `"` + body + `"`. In the body, a run of n backslashes followed by
   `"` becomes 2n+1 backslashes and `"`; a run of n backslashes at the end
   becomes 2n backslashes; other backslashes stay; `"` becomes `\"`. `""` is
@@ -162,8 +170,15 @@ Reader: cmd.exe, parsing the string as a command line, then the program's C
 runtime. The string works in each of `cmd.exe /d /s /c "<S>"`,
 `cmd.exe /d /c "<S>"`, `cmd.exe /d /c <S>`, `cmd.exe /d /s /c <S>`, at an
 interactive prompt, after `&&` and inside a parenthesized block, and as a line
-in a batch file (for a batch file, the file's encoding must match cmd's code
-page).
+in a batch file.
+
+cmd.exe must read the string exactly once: carets escape one reading. A
+parenthesized block on either side of a pipe (handed to a new cmd.exe), the
+command of `for /f ... in ('<S>')`, and `<S>` as the argument of another
+`cmd /c` are read twice and are outside the contract. A batch file must be in
+the code page cmd.exe reads it with (or UTF-8 after `chcp 65001`): a UTF-8 byte
+read as a lead byte of code page 932 swallows the next byte, which can be a
+caret.
 
 `join`: `@"` + program + `"`, then for each argument a space and `quote(arg)`.
 
@@ -208,19 +223,32 @@ Reader: PowerShell (Windows PowerShell 5.1 or PowerShell 7) parsing the string
 as code (a `-Command` argument, a line in a script), then PowerShell's
 native-argument passing, then the program's C runtime.
 
-`join`: `& ` + literal(program), then for each argument a space and
+`join`: `& ` + string(program), then for each argument a space and
 `quote(arg)`.
 
 - `&` is the call operator. Without it, a statement starting with a quoted
   string is an expression, so `"C:\x.exe" a` is a parser error.
 
-literal(s): `'` + s with each of `'`, `‘`, `’`, `‚`, `‛` (U+0027, U+2018 to
-U+201B) doubled + `'`. PowerShell treats all five as single quotes, and doubling
-any of them yields that one character. This matches PowerShell's own
-`CodeGeneration.EscapeSingleQuotedStringContent`. Nothing is expanded inside
-single quotes (`$`, backtick, `%`).
+string(s) is printable ASCII only (U+0020 to U+007E):
 
-`quote(arg)`: literal(arg), after the checks below.
+- If every character of s is printable ASCII: `'` + s with `'` doubled + `'`.
+  Nothing is expanded inside single quotes (`$`, backtick, `%`).
+- Otherwise a parenthesized concatenation of such literals (runs of printable
+  ASCII) and `[char]0xXXXX` (one per UTF-16 code unit of every other
+  character), always starting with a literal (`''` if needed), because
+  `[char] + [char]` adds numbers in PowerShell: `café` becomes
+  `('caf'+[char]0x00E9)`, an emoji `(''+[char]0xD83D+[char]0xDE00)`.
+
+Why ASCII: PowerShell treats `‘ ’ ‚ ‛` (U+2018 to U+201B) as single quotes.
+Windows PowerShell 5.1 reads a script without a byte order mark in the ANSI
+code page, where UTF-8 bytes such as 0x91 (in `Ñ`, C3 91) are `‘`, so a
+literal `'Ñ;calc;#'` ends early and runs `calc` (found by the builder check,
+confirmed on the runner). Doubling the five quote characters, as PowerShell's
+`CodeGeneration.EscapeSingleQuotedStringContent` does, protects only text that
+arrives unchanged; ASCII arrives unchanged in every code page and through
+line-ending conversion.
+
+`quote(arg)`: string(arg), after the checks below.
 
 PowerShell builds the program's command line from the argument values, and that
 stage differs by version. Windows PowerShell 5.1, and PowerShell 7 with
@@ -237,8 +265,9 @@ passes the same way, and refuses:
 - an argument that contains whitespace and ends with `\` (5.1 adds the quotes
   but does not double the trailing backslashes, so the closing quote is escaped
   and the next argument is joined to this one). Whitespace here is .NET's
-  `char.IsWhiteSpace`, which equals Unicode `White_Space` (no-break space and
-  ideographic space included; verified);
+  `char.IsWhiteSpace`: Unicode `White_Space` (no-break space and ideographic
+  space included; verified), plus U+180E, a space separator before Unicode 6.3
+  that older .NET Framework data may still treat as one;
 - an argument equal to `--%`. PowerShell compares each argument value with the
   stop-parsing token `--%` even when it was quoted, drops it, and passes every
   later argument raw, without quotes and with `%name%` expanded (verified in 5.1
@@ -269,7 +298,7 @@ impl Error {
 
 #[non_exhaustive]
 pub enum ErrorKind {
-    Nul, EmptyProgram, QuoteInProgram, BatchFile,          // all modules
+    Nul, EmptyProgram, QuoteInProgram, BatchFile, CmdExe,  // all modules
     Percent, Exclamation, ControlCharacter,                // cmd
     EmptyArgument, QuoteInArgument, TrailingBackslash, StopParsingToken, // powershell
 }
@@ -282,13 +311,19 @@ pub enum Position { Program, Argument(usize) } // index into args, from 0
 `std::error::Error`. `ErrorKind` implements `Display` (the reason alone). The
 first refused character in the first refused string is reported.
 
-### 5.6 Batch-file detection
+### 5.6 Batch-file and cmd.exe detection
 
-Best effort, in all three modules: strip a leading drive designator (`C:`), take
-the last path component (after the last `\` or `/`), split it on `:` (alternate
-data streams), trim trailing dots and spaces from each piece (Windows ignores
-them in file names), and refuse if any piece ends with `.bat` or `.cmd`, ignoring
-ASCII case. Resolution through `PATHEXT` cannot be seen and is documented.
+Best effort, in all three modules. Strip a leading drive designator (`C:`).
+Windows applies `.` and `..` segments before it opens a path, and does not
+document how it reads segments made only of dots and spaces, so take every
+plausible last component: the last one as written, and the last one after
+applying the segments where only `..` goes up or where anything starting with
+`..` goes up (other dot-and-space segments are dropped). For each, split on `:`
+(alternate data streams) and trim trailing dots and spaces from each piece
+(Windows ignores them). Refuse a batch file if any piece ends with `.bat` or
+`.cmd`, and cmd.exe if a name (the piece before any `:`) is `cmd` or
+`cmd.exe`, ignoring ASCII case. Resolution through `PATHEXT` and a renamed copy
+of cmd.exe cannot be seen and are documented.
 
 ### 5.7 Layout
 
@@ -299,9 +334,10 @@ src/error.rs          Error, ErrorKind, Position
 src/msvcrt.rs         C runtime rules (also used by cmd)
 src/cmd.rs
 src/powershell.rs
-src/program.rs        program checks shared by the modules, batch detection
-tests/                cross-platform tests: golden strings, reader models, random round trips
-testkit/              publish = false: argv-echo and the Windows round-trip tests
+src/program.rs        program checks shared by the modules, batch and cmd.exe detection
+testkit/              publish = false: reader models, refusal oracle, seeded generator,
+                      hard cases, argv-echo, model tests (every platform) and
+                      the Windows round-trip tests
 docs/superpowers/     this spec and the implementation plan
 .github/workflows/ci.yml
 ```
@@ -335,20 +371,27 @@ program that prints its command line and its argv as parsed by Rust's `std`,
 ### 6.2 Tests
 
 - Unit tests in each module: golden strings and every refusal rule.
-- Reader models (`tests/`, run on Linux and Windows): independent
-  implementations of the C runtime parser (post-2008 and pre-2008 `""` rules),
-  of cmd.exe's `/c` quote rules plus the caret, quote and operator scan, and of
-  PowerShell's single-quote tokenizer plus native-argument passing for 5.1
+- Reader models (`testkit/tests/models.rs`, run on Linux and Windows):
+  independent implementations of the C runtime parser (post-2008 and pre-2008
+  `""` rules), of cmd.exe's `/c` quote rules plus the caret, quote and operator
+  scan, and of PowerShell's tokenizer for the output form (printable ASCII,
+  literals and `[char]` concatenations) plus native-argument passing for 5.1
   Legacy, 7 Legacy and 7 Standard. Property: for seeded random programs and
-  arguments, `join` succeeds exactly when no refusal rule applies, and every
-  model then reads back the arguments.
-- Windows round trips (`testkit/`, CI only): known hard cases and seeded random
-  cases through `CreateProcessW` (msvcrt); cmd.exe in the four `/c` forms, with
-  `/v:on`, with `/e:off`, and from a batch file (cmd); powershell.exe and
-  pwsh.exe from a script file and from `-Command`, pwsh also under Legacy,
+  arguments, `join` succeeds exactly when no refusal rule applies (an
+  independent oracle), and every model then reads back the arguments.
+- Windows round trips (`testkit/tests/windows.rs`, CI only): known hard cases,
+  200 arguments, a long argument and seeded random cases through `CreateProcessW`
+  (msvcrt); cmd.exe in the four `/c` forms, with `/v:on`, with `/e:off`, and
+  from a batch file (cmd); powershell.exe and pwsh.exe from a script file
+  without a byte order mark and from `-Command`, pwsh also under Legacy,
   Standard and Windows (powershell). The programs are copies of argv-echo in
-  directories whose names contain special characters. Each case checks the argv
-  seen by Rust's `std`, `CommandLineToArgvW` and the Universal CRT.
+  directories whose names contain special and non-ASCII characters. Each case
+  checks the argv seen by Rust's `std`, `CommandLineToArgvW` and the Universal
+  CRT.
+- The harness must also fail on strings known to be read wrongly: the original
+  form without `@`, a trailing backslash that is not doubled, what Windows
+  PowerShell 5.1 mangles, `--%`, and a non-ASCII literal in a script without a
+  byte order mark under 5.1.
 
 ### 6.3 CI
 
@@ -371,11 +414,12 @@ they can be checked.
   many special cases (`--%`, `@`, `,`, leading `-`, `$`, `(`), and readability
   matters less than certainty.
 - msvcrt: quote `*` and `?`.
-- Refuse batch-file programs in every module (best effort, 5.6).
+- Refuse batch-file programs and cmd.exe itself in every module (best effort,
+  5.6).
 - Neither the `%cd:~,%` trick nor forced Legacy mode (2, 5.4).
-- PowerShell: control characters other than NUL are accepted (single-quoted
-  strings may span lines; the native stage quotes them). The random round trips
-  include them; if a reader disagrees, they become a refusal.
+- PowerShell: the output is printable ASCII, with `[char]` casts for every
+  other character (5.4). Control characters other than NUL are accepted and
+  written as casts.
 - MSRV 1.85, the first release with edition 2024.
 - A small seeded generator instead of `proptest`: no dev-dependencies, and the
   Windows round trips must batch many cases into one shell process, which does
@@ -388,12 +432,18 @@ they can be checked.
 
 ## 8. Safety limits (also in the README)
 
-- The program must read its command line with the MSVC CRT rules. Batch files
-  are refused, but a name resolved through `PATHEXT`, a script host
-  (`.vbs`, `.js`), a cmd.exe built-in reached without the module, or a program
-  with its own parser (for example one that treats `/` options specially) is
-  outside the contract.
-- ANSI programs in legacy code pages: best-fit conversion (5.1).
+- The program must read its command line with the MSVC CRT rules. cmd.exe and
+  batch files are refused, but a name resolved through `PATHEXT`, a renamed
+  copy of cmd.exe, a script host (`.vbs`, `.js`), or a program with its own
+  parser (for example one that treats `/` options specially) is outside the
+  contract.
+- Wildcard expansion by the program (the Universal CRT's `setargv.obj`
+  expands quoted arguments too).
+- Code pages: best-fit conversion to an ANSI code page, ANSI programs in legacy
+  code pages, and batch files saved in another code page than cmd.exe reads
+  (5.1, 5.3).
+- cmd.exe reading the string twice: a parenthesized block on either side of a
+  pipe, `for /f ('…')`, `cmd /c` nested in another command (5.3).
 - cmd.exe: `%` and `!` cannot be passed at all. Use the `powershell` or
   `msvcrt` module, or 8.3 short paths for programs, when they matter.
 - PowerShell: empty arguments, `"`, whitespace with a trailing backslash, and
@@ -406,3 +456,25 @@ they can be checked.
 
 Names of private helpers, the exact random alphabet and case counts, test file
 organization, and the wording of error messages, within the rules above.
+
+## 10. Builder check
+
+A fresh reviewer read the first version of this spec as a builder would. Under
+the user's rule (one approval, then straight to the PR), the builder settled
+everything it raised; nothing changed the approved approach.
+
+- Is text converted before the reader parses it (a script file without a byte
+  order mark in Windows PowerShell 5.1, a batch file in another code page, ANSI
+  APIs)? For PowerShell this is in scope: the output became printable ASCII
+  (5.4), and a test shows the misreading on the runner. cmd.exe has no escape
+  for non-ASCII characters, so for `cmd` it is a documented condition (5.1,
+  5.3, 8).
+- Are programs that expand wildcards in the contract? No: the Universal CRT
+  expands quoted arguments too. The docs no longer claim that quoting stops it
+  (5.2, 8).
+- cmd.exe reading a command twice (pipes with blocks, `for /f`, nested `cmd /c`)
+  consumes the carets twice: outside the contract, documented (5.3, 8).
+- `C:\t\run.bat\.` and `C:\t\run.bat\x\..` passed the first batch check, and
+  cmd.exe itself passed as a program: both are refused now (5.1, 5.6).
+- U+180E: already part of the whitespace set for the trailing-backslash rule
+  (5.4).
