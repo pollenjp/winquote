@@ -131,6 +131,12 @@ pub struct Programs {
     pub special: String,
     /// `…\%USERNAME% !OS! x\argv-echo.exe`, which cmd.exe cannot be given.
     pub expanding: String,
+    /// A directory name that Windows PowerShell 5.1 cannot read as a wildcard
+    /// pattern (`[]`, an unclosed `[`) and that has a backtick, the wildcard
+    /// escape character, and non-ASCII.
+    pub wildcard: String,
+    /// `…\plain\argv-echo[1].exe`: a wildcard pattern in the file name.
+    pub wildcard_name: String,
 }
 
 impl Programs {
@@ -140,6 +146,8 @@ impl Programs {
             self.plain.clone(),
             self.spaced.clone(),
             self.special.clone(),
+            self.wildcard.clone(),
+            self.wildcard_name.clone(),
         ]
     }
 }
@@ -149,13 +157,14 @@ pub fn programs(echo: &Path) -> &'static Programs {
     static PROGRAMS: OnceLock<Programs> = OnceLock::new();
     PROGRAMS.get_or_init(|| {
         let base = echo.parent().expect("echo directory").join("winquote-rt");
-        let copy = |dir: &str| -> String {
+        let copy_as = |dir: &str, name: &str| -> String {
             let dir: PathBuf = base.join(dir);
             std::fs::create_dir_all(&dir).expect("create directory");
-            let target = dir.join("argv-echo.exe");
+            let target = dir.join(name);
             std::fs::copy(echo, &target).expect("copy argv-echo");
             target.to_str().expect("UTF-8 path").to_owned()
         };
+        let copy = |dir: &str| copy_as(dir, "argv-echo.exe");
         Programs {
             plain: copy("plain"),
             spaced: copy("a b"),
@@ -163,6 +172,8 @@ pub fn programs(echo: &Path) -> &'static Programs {
                 "x&y (z)^q$w@e'r`t~u;i,o=p+a#s{d}f[g]h \u{2019}\u{2018}\u{201a}\u{201b} 日本",
             ),
             expanding: copy("%USERNAME% !OS! x"),
+            wildcard: copy("a[]b x[y z] [q] w`v {}[]~ caf\u{e9} u["),
+            wildcard_name: copy_as("plain", "argv-echo[1].exe"),
         }
     })
 }
@@ -377,12 +388,19 @@ pub fn ansi_code_page() -> u32 {
 
 /// Runs `code` with `shell -Command <code>`.
 pub fn run_ps_command(shell: &str, code: &str) -> Result<Seen, String> {
-    let output = Command::new(shell)
+    let output = ps_command_output(shell, code, &[])?;
+    single(&output, &format!("{shell} -Command {code}"))
+}
+
+/// Runs `code` with `-Command` and returns what the shell did, with `env`
+/// added to the environment of the shell and of what it starts.
+pub fn ps_command_output(shell: &str, code: &str, env: &[(&str, &str)]) -> Result<Output, String> {
+    Command::new(shell)
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
         .arg(code)
+        .envs(env.iter().copied())
         .output()
-        .map_err(|e| format!("spawn {shell}: {e}"))?;
-    single(&output, &format!("{shell} -Command {code}"))
+        .map_err(|e| format!("spawn {shell}: {e}"))
 }
 
 /// Runs `job` over `items` on a few threads, keeping the order.

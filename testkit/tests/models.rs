@@ -88,6 +88,27 @@ fn powershell_model_matches_observations() {
     // `[char] + [char]` adds numbers in PowerShell.
     assert!(ps::invocation("& 'p' $([char]0x41+[char]0x42)").is_err());
     assert!(ps::invocation("'p' 'a'").is_err());
+
+    // A program with wildcard characters: 5.1 reads a pattern, 7 a literal.
+    let by_version = |pattern: &str, literal: &str| {
+        format!(
+            "& {}{pattern}{}{literal}}}) 'a'",
+            ps::BY_VERSION,
+            ps::ELSE_LITERAL
+        )
+    };
+    assert_eq!(
+        ps::invocation(&by_version(r"'C:\q`[1`]\x.exe'", r"'C:\q[1]\x.exe'")),
+        Ok((r"C:\q[1]\x.exe".to_owned(), v(&["a"])))
+    );
+    // 5.1 would read an unescaped `[` as a pattern.
+    assert!(ps::invocation(r"& 'C:\q[1]\x.exe' 'a'").is_err());
+    assert!(ps::invocation(r"& 'C:\a`b\x.exe' 'a'").is_err());
+    assert!(ps::invocation(&by_version(r"'C:\q[1]\x.exe'", r"'C:\q[1]\x.exe'")).is_err());
+    // The two spellings must name the same file.
+    assert!(ps::invocation(&by_version(r"'C:\q`[1`]\x.exe'", r"'C:\q[2]\x.exe'")).is_err());
+    assert_eq!(ps::unescape_pattern("a```[b`]"), Ok("a`[b]".to_owned()));
+    assert!(ps::unescape_pattern("a`").is_err());
 }
 
 #[test]

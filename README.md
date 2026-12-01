@@ -111,6 +111,23 @@ a byte misread in another code page can swallow a caret.
 `& '<program>' '<arg>' ...`: the call operator and single-quoted literals, in
 which PowerShell expands nothing.
 
+PowerShell reads the program after `&` as a wildcard pattern. Windows
+PowerShell 5.1 then fails to start `C:\a[]b\tool.exe` ("The specified wildcard
+character pattern is not valid") and, given `C:\q[1]\tool.exe`, starts
+`C:\q1\tool.exe` if that exists. PowerShell 7 reads the path literally, but
+when the named file is missing it may start another file that matches. So a
+program that contains `[`, `]`, `` ` ``, `*` or `?` becomes code that picks its
+spelling by version: the pattern with those characters escaped by a backtick
+for 5.1 (which PowerShell 7 would not unescape), `Get-Item -LiteralPath` for 7.
+Exactly the named file starts, or nothing does:
+
+```text
+& $(if ($PSVersionTable.PSVersion.Major -lt 6) {'C:\q`[1`]\tool.exe'} else {Microsoft.PowerShell.Management\Get-Item -LiteralPath 'C:\q[1]\tool.exe'}) 'a'
+```
+
+Arguments are not read as patterns: `[`, `*` and `?` in them are passed as
+they are.
+
 The output is printable ASCII only. A string with any other character
 (non-ASCII, tab, line feed) becomes a subexpression such as
 `$('caf'+[char]0x00E9)`. Windows PowerShell 5.1 reads a script file without a
@@ -135,16 +152,25 @@ accepted.
 | NUL | Ends the command line. |
 
 With `-Command`, PowerShell exits with 1 when the program fails, not with the
-program's exit code. Append `; exit $LASTEXITCODE` when the code matters, for
-example in a hook:
+program's exit code. When the code matters, for example in a hook, append
+`; if ($?) { exit 0 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1`
+(the form Codex appends to its hooks): 0 on success, the program's own exit
+code when it is not 0, and 1 when the program did not start. Do not append
+only `; exit $LASTEXITCODE`: when the program did not start, `$LASTEXITCODE`
+is empty and PowerShell exits with 0, so the failure looks like success.
 
 ```rust
 use winquote::powershell;
 
+const EXIT: &str = "; if ($?) { exit 0 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1";
+
 fn main() -> Result<(), winquote::Error> {
     let code = powershell::join(r"C:\Users\alice\bin\tool.exe", ["hook", "pre-commit"])?;
-    let command = format!("{code}; exit $LASTEXITCODE");
-    assert_eq!(command, r"& 'C:\Users\alice\bin\tool.exe' 'hook' 'pre-commit'; exit $LASTEXITCODE");
+    let command = format!("{code}{EXIT}");
+    assert_eq!(
+        command,
+        r"& 'C:\Users\alice\bin\tool.exe' 'hook' 'pre-commit'; if ($?) { exit 0 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1"
+    );
     Ok(())
 }
 ```
@@ -196,13 +222,19 @@ fn main() -> Result<(), winquote::Error> {
   `-Command`, PowerShell 7 also under each `$PSNativeCommandArgumentPassing`
   value. A small program prints the argv it received as parsed by Rust's `std`,
   `CommandLineToArgvW` and the Universal C runtime, and every case must match
-  exactly. The programs live in directories named with
+  exactly, argv\[0\] included. The programs live in directories named with
   `` & ( ) ^ $ @ ' ` ; , = + # { } [ ] ~ ``, non-ASCII and the Unicode quotes
-  and, where allowed, `%` and `!`.
+  and, where allowed, `%` and `!`, among them `[]`, an unclosed `[` and a `[1]`
+  in the file name. PowerShell must also start exactly the named file when
+  another file matches its path read as a wildcard pattern, start nothing when
+  the named file is missing, and exit with the program's code under the
+  recommended suffix. The wildcard handling was also checked once with
+  PowerShell 7.0.13, 7.2.24 and 7.4.6 on the same runners.
 - The same harness must fail on strings known to be read wrongly (the unescaped
   form that started this crate, what Windows PowerShell 5.1 mangles, `--%`, a
-  non-ASCII literal in a script without a byte order mark), so that a passing
-  run means something.
+  non-ASCII literal in a script without a byte order mark, the plain program
+  literal of 0.1.0 in a directory named with `[ ]`, `; exit $LASTEXITCODE`
+  after a program that did not start), so that a passing run means something.
 
 ## Minimum supported Rust version
 
