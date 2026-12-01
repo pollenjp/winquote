@@ -208,3 +208,56 @@ fn powershell_with_command() {
     });
     assert_no_failures("powershell -Command", failures(&jobs, results));
 }
+
+fn strings<const N: usize>(items: [&str; N]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// The harness must see breakage: strings known to be read wrongly must fail
+/// the checks, so that the round trips above mean something.
+#[test]
+fn harness_detects_known_breakage() {
+    let p = programs();
+
+    // The original bug: without `@`, `cmd.exe /d /c <S>` strips the quote that
+    // protects `&` in the path. The crate's own line passes in the same form.
+    let args = strings(["x y", "a&b"]);
+    let bare = format!("\"{}\" ^\"x y^\" a^&b", p.special);
+    let result = win::run_cmd(win::CmdForm::SlashCBare, &bare);
+    assert!(
+        result
+            .and_then(|seen| seen.check(Some(&p.special), &args))
+            .is_err()
+    );
+    let good = winquote::cmd::join(&p.special, &args).expect("accepted");
+    let result = win::run_cmd(win::CmdForm::SlashCBare, &good);
+    assert_eq!(
+        result.and_then(|seen| seen.check(Some(&p.special), &args)),
+        Ok(())
+    );
+
+    // A trailing backslash before the closing quote must be doubled.
+    let bad = format!("\"{}\" \"a b\\\" c", p.plain);
+    let seen = win::run_msvcrt(&p.plain, &bad).expect("runs");
+    assert!(
+        seen.check(Some(&p.plain), &strings(["a b\\", "c"]))
+            .is_err()
+    );
+
+    // Windows PowerShell 5.1 mangles what `powershell::quote` refuses.
+    for arg in ["a b\\", "a\"b", ""] {
+        let code = format!("& '{}' '{arg}' 'z'", p.plain);
+        let seen = win::run_ps_command("powershell.exe", &code).expect("runs");
+        assert!(seen.check(None, &strings([arg, "z"])).is_err(), "{arg:?}");
+    }
+
+    // Both versions swallow `--%` and unquote what follows.
+    for shell in ["powershell.exe", "pwsh.exe"] {
+        let code = format!("& '{}' '--%' 'a b'", p.plain);
+        let seen = win::run_ps_command(shell, &code).expect("runs");
+        assert!(
+            seen.check(None, &strings(["--%", "a b"])).is_err(),
+            "{shell}"
+        );
+    }
+}
